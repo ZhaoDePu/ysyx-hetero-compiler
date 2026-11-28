@@ -966,9 +966,34 @@ static int ready_and_idle(run_t *run)
            poll_status(run, 0, Z15_NPU_BUSY | Z15_GPU_BUSY | Z15_DMA_BUSY);
 }
 
-static int attach(const ysyx_program_t *p, const ysyx_hal_t *hal, const ysyx_input_t *inputs,
-                  size_t count, const char **error)
+static int kv_segment_sparse(const ysyx_program_t *p, uint32_t first, uint32_t end);
+static double monotonic_ms(void);
+
+static int kv_auto(const ysyx_program_t *p)
 {
+    const char *mode = getenv("YSYX_EXEC_MODE");
+    return p && p->kv_steps && (!mode || !strcmp(mode, "auto"));
+}
+
+static int kv_all_sparse(const ysyx_program_t *p)
+{
+    uint32_t first = 0;
+    for (uint32_t i = 0; i < p->sections[COMMANDS].count; ++i) {
+        if (get(record(p, COMMANDS, i), 0) != KV_YIELD)
+            continue;
+        if (!kv_segment_sparse(p, first, i))
+            return 0;
+        first = i + 1;
+    }
+    return first == p->sections[COMMANDS].count ||
+           kv_segment_sparse(p, first, p->sections[COMMANDS].count);
+}
+
+static int attach(const ysyx_program_t *p, const ysyx_hal_t *hal, const ysyx_input_t *inputs,
+                  size_t count, int sparse_mmio, const char **error)
+{
+    const int timing = p && p->kv_steps && getenv("YSYX_KV_PREP_TIMING");
+    const double begin = timing ? monotonic_ms() : 0;
     if (compatible_hal(p, hal, error))
         return -1;
     if (!inputs && count)
@@ -978,14 +1003,25 @@ static int attach(const ysyx_program_t *p, const ysyx_hal_t *hal, const ysyx_inp
     run_t run = {.program = p, .hal = hal};
     if (ready_and_idle(&run))
         return fail(error, "Z15 Balanced ABI absent, busy or reporting a sticky fault");
-    const int mode = z15_cmdq_select(hal);
+    const double base_done = timing ? monotonic_ms() : 0;
+    const int mode = sparse_mmio ? 0 : z15_cmdq_select(hal);
     if (mode < 0)
         return fail(error, "Z15 firmware does not advertise Phase 18 CMDQ");
     if (mode && !z15_cmdq_idle(hal))
         return fail(error, "Z15 CMDQ is busy or reports a pending fault");
-    uint64_t bytes = 0;
-    if (write_static(p, hal, &bytes) || write_inputs(p, hal, inputs, count, &bytes))
+    const double select_done = timing ? monotonic_ms() : 0;
+    uint64_t static_bytes = 0, input_bytes = 0;
+    if (write_static(p, hal, &static_bytes))
         return fail(error, "DDR initial image or runtime input write failed");
+    const double static_done = timing ? monotonic_ms() : 0;
+    if (write_inputs(p, hal, inputs, count, &input_bytes))
+        return fail(error, "DDR initial image or runtime input write failed");
+    if (timing)
+        fprintf(stderr, "KV_PREP sparse_mmio=%d cmdq_probe_skipped=%d base_ms=%.3f "
+                "select_ms=%.3f static_ms=%.3f input_ms=%.3f static_bytes=%" PRIu64
+                " input_bytes=%" PRIu64 "\n",
+                sparse_mmio, sparse_mmio, base_done - begin, select_done - base_done,
+                static_done - select_done, monotonic_ms() - static_done, static_bytes, input_bytes);
     return 0;
 }
 
@@ -1167,18 +1203,19 @@ static int kv_segment_sparse(const ysyx_program_t *p, uint32_t first, uint32_t e
 }
 
 static int execute_auto(const ysyx_program_t *p, const ysyx_hal_t *hal, uint32_t start,
-                        uint32_t end, ysyx_stats_t *stats, FILE *trace, const char **error)
+                        uint32_t end, ysyx_stats_t *stats, FILE *trace, int sparse_known,
+                        const char **error)
 {
-    const int mode = z15_cmdq_select(hal);
+    const int auto_kv = kv_auto(p);
+    const int sparse_mmio = auto_kv && (sparse_known || kv_segment_sparse(p, start, end));
+    const int mode = sparse_mmio ? 0 : z15_cmdq_select(hal);
     if (mode < 0)
         return fail(error, "Z15 firmware does not advertise Phase 18 CMDQ");
     z15_cmdq_plan *plan = NULL;
     ysyx_stats_t queued = {0};
-    const char *selection = getenv("YSYX_EXEC_MODE");
-    const int auto_kv = mode && p->kv_steps && (!selection || !strcmp(selection, "auto"));
-    if (auto_kv && kv_segment_sparse(p, start, end)) {
+    if (sparse_mmio) {
         if (trace || getenv("YSYX_CMDQ_STATS"))
-            fputs("CMDQ auto: sparse KV segment uses MMIO (recording skipped)\n", trace ? trace : stderr);
+            fputs("CMDQ auto: sparse KV segment uses MMIO (probe and recording skipped)\n", trace ? trace : stderr);
     } else if (mode && record_range(p, &plan, &queued, start, end, error)) {
         return -1;
     }
@@ -1200,9 +1237,10 @@ int ysyx_execute(const ysyx_program_t *p, const ysyx_hal_t *hal, const ysyx_inpu
 {
     if (!stats)
         return fail(error, "missing runtime statistics");
-    if (attach(p, hal, inputs, count, error))
+    const int sparse_mmio = kv_auto(p) && kv_segment_sparse(p, 0, p->sections[COMMANDS].count);
+    if (attach(p, hal, inputs, count, sparse_mmio, error))
         return -1;
-    return execute_auto(p, hal, 0, p->sections[COMMANDS].count, stats, trace, error);
+    return execute_auto(p, hal, 0, p->sections[COMMANDS].count, stats, trace, sparse_mmio, error);
 }
 
 static int read_symbol(const ysyx_hal_t *hal, const ysyx_symbol_t *symbol, void *data, size_t size)
@@ -1476,6 +1514,7 @@ struct ysyx_kv_session {
     const ysyx_hal_t *hal;
     uint32_t cursor, next_step;
     int failed;
+    int sparse_mmio;
 };
 
 uint32_t ysyx_kv_step_count(const ysyx_program_t *p)
@@ -1494,7 +1533,8 @@ int ysyx_kv_begin(const ysyx_program_t *p, const ysyx_hal_t *hal, const ysyx_inp
     ysyx_kv_session_t *session = calloc(1, sizeof(*session));
     if (!session)
         return fail(error, "out of memory opening KV session");
-    if (attach(p, hal, inputs, count, error)) {
+    session->sparse_mmio = kv_auto(p) && kv_all_sparse(p);
+    if (attach(p, hal, inputs, count, session->sparse_mmio, error)) {
         free(session);
         return -1;
     }
@@ -1518,7 +1558,7 @@ int ysyx_kv_step(ysyx_kv_session_t *s, uint32_t step, ysyx_stats_t *stats, FILE 
     uint32_t end = s->cursor;
     while (end < p->sections[COMMANDS].count && get(record(p, COMMANDS, end), 0) != KV_YIELD)
         ++end;
-    if (end == p->sections[COMMANDS].count || execute_auto(p, s->hal, s->cursor, end, stats, trace, error)) {
+    if (end == p->sections[COMMANDS].count || execute_auto(p, s->hal, s->cursor, end, stats, trace, s->sparse_mmio, error)) {
         s->failed = 1;
         return end == p->sections[COMMANDS].count ? fail(error, "missing KV checkpoint") : -1;
     }

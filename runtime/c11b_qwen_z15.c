@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "c11b_qwen_z15_cmdq.h"
+#include "c18c_profile.h"
 
 #include "c12_qwen_ref.h"
 #include "z15_regs.h"
@@ -59,6 +60,7 @@ struct c11b_z15 {
     uint32_t ring;
     uint64_t vpu_ticks, dma_bytes, expanded_bytes, ddr_peak;
     uint32_t dma_moves;
+    int profile_enabled;
     int failed, rope_resident, residual_resident, reduce_resident, pipeline, turbo;
     int8_t *expanded;
     valence_target target;
@@ -97,7 +99,9 @@ static int queue_add(c11b_z15 *d, z15_cmdq_op op, uint32_t reg, uint32_t value)
 static int run_queue(c11b_z15 *d, z15_cmdq_plan *plan)
 {
     z15_cmdq_stats stats = {0};
+    const uint64_t begin = c18c_stamp(d->profile_enabled);
     int rc = z15_cmdq_run(plan, d->hal, &stats);
+    c18c_add(&d->submissions.cmdq_ns, begin);
     if (!rc && d->p19) {
         uint32_t code = 0;
         rc = d->hal->mmio_read32(d->hal->ctx, Z15_TMA_ERR, &code) || code;
@@ -263,33 +267,52 @@ static int ticks(c11b_z15 *d, unsigned reg, uint64_t *value)
     return -1;
 }
 
+static int host_sync(c11b_z15 *d, unsigned where, size_t bytes, int direction)
+{
+    const uint64_t begin = c18c_stamp(d->profile_enabled);
+    const int rc = d->hal->cache_sync(d->hal->ctx, where, bytes, direction);
+    c18c_add(&d->submissions.cache_sync_ns, begin);
+    return rc;
+}
+
 static int host_write(c11b_z15 *d, unsigned where, const void *data, size_t bytes)
 {
-    if (queue_flush(d) || where > Z15_POOL_SIZE || bytes > Z15_POOL_SIZE - where ||
-        d->hal->ddr_write(d->hal->ctx, where, data, bytes) ||
-        d->hal->cache_sync(d->hal->ctx, where, bytes, YSYX_SYNC_FOR_DEVICE)) {
-        d->failed = 1;
-        return -1;
-    }
+    if (queue_flush(d) || where > Z15_POOL_SIZE || bytes > Z15_POOL_SIZE - where)
+        goto failed;
+    const uint64_t begin = c18c_stamp(d->profile_enabled);
+    const int rc = d->hal->ddr_write(d->hal->ctx, where, data, bytes);
+    c18c_add(&d->submissions.ddr_write_ns, begin);
+    if (rc || host_sync(d, where, bytes, YSYX_SYNC_FOR_DEVICE))
+        goto failed;
     ++d->submissions.host_writes;
     if ((uint64_t)where + bytes > d->ddr_peak)
         d->ddr_peak = (uint64_t)where + bytes;
     return 0;
+
+failed:
+    d->failed = 1;
+    return -1;
 }
 
 static int host_read_as(c11b_z15 *d, unsigned where, void *data, size_t bytes,
                         enum valence_read_kind kind)
 {
     if (queue_flush(d) || where > Z15_POOL_SIZE || bytes > Z15_POOL_SIZE - where ||
-        d->hal->cache_sync(d->hal->ctx, where, bytes, YSYX_SYNC_FOR_HOST) ||
-        d->hal->ddr_read(d->hal->ctx, where, data, bytes)) {
-        d->failed = 1;
-        return -1;
-    }
+        host_sync(d, where, bytes, YSYX_SYNC_FOR_HOST))
+        goto failed;
+    const uint64_t begin = c18c_stamp(d->profile_enabled);
+    const int rc = d->hal->ddr_read(d->hal->ctx, where, data, bytes);
+    c18c_add(&d->submissions.ddr_read_ns, begin);
+    if (rc)
+        goto failed;
     ++d->submissions.host_reads;
     ++d->submissions.read_calls[kind];
     d->submissions.read_bytes[kind] += bytes;
     return 0;
+
+failed:
+    d->failed = 1;
+    return -1;
 }
 
 static int host_read(c11b_z15 *d, unsigned where, void *data, size_t bytes)
@@ -327,9 +350,9 @@ static int dma_begin(c11b_z15 *d, unsigned offset, unsigned sram, unsigned bytes
         {Z15_DMA_BYTES, bytes}, {Z15_DMA_FLAGS, 2u | (unsigned)store}
     };
     const valence_cmd_batch_t batch = {desc, sizeof(desc) / sizeof(desc[0]), Z15_START_DMA};
-    if (ready(d, 0, Z15_DMA_BUSY) ||
-        d->hal->cache_sync(d->hal->ctx, offset, bytes, YSYX_SYNC_FOR_DEVICE) ||
-        submit_batch(d, &batch))
+    /* All CPU-owned writes are released in host_write and at CMDQ
+       upload. PL-to-PL transfers never acquire CPU ownership. */
+    if (ready(d, 0, Z15_DMA_BUSY) || submit_batch(d, &batch))
         return -1;
     d->dma_bytes += bytes;
     ++d->dma_moves;
@@ -1359,6 +1382,7 @@ static c11b_z15 *open_device(const ysyx_hal_t *hal, const uint8_t *image, size_t
     c11b_z15 *d = calloc(1, sizeof(*d));
     if (!d)
         return NULL;
+    d->profile_enabled = c18c_profile_enabled();
     d->target = target;
     if (target == VALENCE_STEP2)
         d->expanded = malloc(MAX_EXPANDED);

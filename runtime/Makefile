@@ -140,7 +140,7 @@ $(addprefix $(OUT)/,c11_qwen_ref.o c11b_qwen_ref.o c11_qwen_chat.o c11b_qwen_cha
 c18b-uio-check: $(OUT)/test-c18b-uio
 	"$<"
 
-$(OUT)/test-c18b-uio: tests/c18b_uio.c hal_linux_uio.c ysyx_rt.h z15_regs.h z15_cmdq.h | $(OUT)
+$(OUT)/test-c18b-uio: tests/c18b_uio.c hal_linux_uio.c ysyx_rt.h z15_regs.h z15_cmdq.h include/valence_cbuf_uapi.h | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) $(LDFLAGS) "$<" $(LDLIBS) -o "$@"
 
 .PHONY: c18b-kv-check
@@ -162,3 +162,26 @@ c18b-kernel-check: $(OUT)/test-c18b-kernels
 
 $(OUT)/test-c18b-kernels: tests/c18b_kernels.c hal_reference_c6.c $(OUT)/c11b_rope_words.h $(OUT)/z15_cmdq.o
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) -I"$(OUT)" $(LDFLAGS) "$<" "$(OUT)/z15_cmdq.o" $(LDLIBS) -o "$@"
+
+$(OUT)/hal_linux_uio.o: include/valence_cbuf_uapi.h
+
+.PHONY: c18c-check
+c18c-check: $(OUT)/test-c18c-cbuf $(OUT)/test-c18c-kv-probe
+	"$(OUT)/test-c18c-cbuf"
+	"$(OUT)/test-c18c-kv-probe" ../deploy/z15_board_kit/cases/60-tinylm-chat/program.yhb
+
+$(OUT)/test-c18c-cbuf: tests/c18c_cbuf.c hal_linux_uio.c include/valence_cbuf_uapi.h | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) $(LDFLAGS) "$<" -Wl,--wrap=open,--wrap=ioctl,--wrap=fopen,--wrap=opendir,--wrap=readdir,--wrap=closedir,--wrap=flock,--wrap=mmap,--wrap=munmap,--wrap=close $(LDLIBS) -o "$@"
+
+$(OUT)/test-c18c-kv-probe: tests/c18c_kv_probe.c $(OUT)/libysyx_rt.a
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) -I. $(LDFLAGS) $^ $(LDLIBS) -o "$@"
+
+$(addprefix $(OUT)/,c11_qwen_ref.o c11b_qwen_ref.o c11_qwen_chat.o c11b_qwen_chat.o c11b_qwen_z15.o): c18c_profile.h
+
+c18c-check: c18c-math-check
+.PHONY: c18c-math-check
+c18c-math-check: $(OUT)/test-c18c-math
+	"$<"
+
+$(OUT)/test-c18c-math: tests/c18c_math.c c11_qwen_ref.c c12_qwen_ref.h c17_simd.h c18c_profile.h | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) $(LDFLAGS) "$<" $(LDLIBS) -o "$@"

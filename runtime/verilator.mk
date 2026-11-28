@@ -96,3 +96,7 @@ $(OUT)/c16_prefill_rtl: $(OUT)/c16_prefill_rtl.o $(C11B_RTL)
 	mv -f -- "$@.tmp" "$@"
 
 $(addprefix $(OUT)/,c11b_qwen_ref.o ysyx_yolo26n_api.o): c17_simd.h
+
+$(OUT)/hal_linux_uio.o: include/valence_cbuf_uapi.h
+
+$(addprefix $(OUT)/,c11_qwen_ref.o c11b_qwen_ref.o c11_qwen_chat.o c11b_qwen_chat.o c11b_qwen_z15.o): c18c_profile.h

@@ -29,6 +29,7 @@ enum valence_read_kind {
 
 typedef struct {
     uint64_t batches, descriptor_words, mmio_writes, doorbells, host_reads, host_writes;
+    uint64_t ddr_read_ns, ddr_write_ns, cache_sync_ns, cmdq_ns;
     uint64_t read_bytes[VALENCE_READ_KINDS], read_calls[VALENCE_READ_KINDS];
 } valence_submission_stats;
 

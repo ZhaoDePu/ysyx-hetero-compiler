@@ -1,5 +1,6 @@
-#include "c17_simd.h"
 #define _POSIX_C_SOURCE 200809L
+#include "c17_simd.h"
+#include "c18c_profile.h"
 #include "c11_qwen_ref.h"
 #include "c12_qwen_ref.h"
 #include "c12_qwen_cache.h"
@@ -34,7 +35,8 @@ struct qwen_reference {
     const uint8_t *image, *rms, *rope, *exp, *kv_scale;
     size_t bytes, layout;
     unsigned context, position, group, protection, kv_bits, grouped_a8, kv4_outliers;
-    int block16;
+    int block16, profile_enabled;
+    c18c_qwen_profile profile;
     uint8_t *packed_kv;
     c12_qwen_device c12_device;
     c12_qwen_capture *c12_capture, *prefill_trace;
@@ -243,6 +245,7 @@ qwen_reference *qwen_reference_open(const char *path)
         munmap((void *)ptr, bytes);
         return NULL;
     }
+    m->profile_enabled = c18c_profile_enabled();
     m->image = ptr;
     m->bytes = bytes;
     if (read_layout(m)) {
@@ -352,7 +355,12 @@ static void quantize_q16(const qwen_reference *m, activation *out,
 
 static int64_t rescale_q24(int64_t value, int32_t scale_q16)
 {
-    return (value / Q24) * scale_q16 + rounded((value % Q24) * scale_q16, Q24);
+    if (scale_q16 < 0)
+        return (value / Q24) * scale_q16 + rounded((value % Q24) * scale_q16, Q24);
+    const uint64_t mag = value < 0 ? 0u - (uint64_t)value : (uint64_t)value;
+    const uint64_t scale = (uint32_t)scale_q16;
+    const uint64_t result = (mag >> 24) * scale + (((mag & (Q24 - 1u)) * scale + Q24 / 2) >> 24);
+    return value < 0 ? -(int64_t)result : (int64_t)result;
 }
 
 static int group_dot(const uint8_t *w, const int8_t *a, unsigned group,
@@ -413,25 +421,60 @@ static int64_t round_even(int64_t value, uint64_t divisor)
     return value < 0 ? -result : result;
 }
 
+/* Same ties-to-even rule as round_even for a power-of-two divisor. */
+static int64_t round_even_shift(int64_t value, unsigned shift)
+{
+    if (!shift)
+        return value;
+    const uint64_t mag = value < 0 ? 0u - (uint64_t)value : (uint64_t)value;
+    const uint64_t q = mag >> shift;
+    const uint64_t half = UINT64_C(1) << (shift - 1);
+    const uint64_t rem = mag & ((half << 1) - 1);
+    const int64_t rounded = (int64_t)(q + (rem > half || (rem == half && (q & 1u))));
+    return value < 0 ? -rounded : rounded;
+}
+
+static void accumulate_block16(int32_t *out, const int32_t *dots, unsigned gain)
+{
+    unsigned lane = 0;
+#if C17_NEON
+    /* Signed W4 x A8 group dots are at most 128*8*127. The product
+       with Q0.8 gain <=256 and its rounding bias fit in signed 32 bits. */
+    const int32x4_t one = vdupq_n_s32(1), bias = vdupq_n_s32(127);
+    for (; lane < 16; lane += 4) {
+        const int32x4_t p = vmulq_n_s32(vld1q_s32(dots + lane), (int32_t)gain);
+        const int32x4_t parity = vandq_s32(vshrq_n_s32(p, 8), one);
+        const int32x4_t v = vshrq_n_s32(vaddq_s32(vaddq_s32(p, bias), parity), 8);
+        vst1q_s32(out + lane, vaddq_s32(vld1q_s32(out + lane), v));
+    }
+#endif
+    for (; lane < 16; ++lane) {
+        const int32_t p = dots[lane] * (int32_t)gain;
+        /* The supported C compilers use arithmetic right shift for signed ints. */
+        out[lane] += (p + 127 + ((p >> 8) & 1)) >> 8;
+    }
+}
+
 static void block16_coefficients(const matrix *mat, const activation *input,
                                  uint64_t *units, uint16_t *coeffs)
 {
     const unsigned groups = mat->inputs / mat->group, panels = mat->outputs / 16;
     const unsigned passes = mat->fine ? 2 : 1;
     for (unsigned panel = 0; panel < panels; ++panel) {
-        uint64_t gain[QWEN_HIDDEN / 64], unit = 1;
+        uint64_t gain[QWEN_HIDDEN / 64], maximum = 1;
         for (unsigned g = 0; g < groups; ++g) {
             const size_t at = (size_t)g * panels + panel;
             gain[g] = (uint64_t)u32(mat->scale + at * 4u) * (uint32_t)input->groups[g];
-            while (unit < gain[g])
-                unit <<= 1;
+            if (maximum < gain[g])
+                maximum = gain[g];
         }
-        units[panel] = unit;
+        const unsigned shift = maximum > 1 ? 64u - (unsigned)__builtin_clzll(maximum - 1) : 0;
+        units[panel] = UINT64_C(1) << shift;
         for (unsigned g = 0; g < groups; ++g) {
             const unsigned at = (panel * groups + g) * passes;
-            coeffs[at] = (uint16_t)round_even((int64_t)(gain[g] << 8), unit);
+            coeffs[at] = (uint16_t)round_even_shift((int64_t)(gain[g] << 8), shift);
             if (passes == 2)
-                coeffs[at + 1] = (uint16_t)round_even((int64_t)(gain[g] << 4), unit);
+                coeffs[at + 1] = (uint16_t)round_even_shift((int64_t)(gain[g] << 4), shift);
         }
     }
 
@@ -439,16 +482,18 @@ static void block16_coefficients(const matrix *mat, const activation *input,
 
 static void block16_finish(const matrix *mat, const int32_t *accum, const uint64_t *units, int32_t *out)
 {
-    const uint64_t fixed_units = UINT64_C(1) << 40;
-    for (unsigned physical = 0; physical < mat->outputs; ++physical) {
-        const uint64_t unit = units[physical / 16];
-        const unsigned logical = u32(mat->permutation + 4u * physical);
-        const uint32_t equalizer = u32(mat->equalizer + 4u * physical);
-        const int64_t product = (int64_t)accum[physical] * equalizer;
-        const int64_t value = unit <= fixed_units
-            ? round_even(product, fixed_units / unit)
-            : product * (int64_t)(unit / fixed_units);
-        out[logical] = bounded(value);
+    for (unsigned panel = 0; panel < mat->outputs / 16; ++panel) {
+        const unsigned exponent = (unsigned)__builtin_ctzll(units[panel]);
+        for (unsigned lane = 0; lane < 16; ++lane) {
+            const unsigned oc = panel * 16 + lane;
+            const unsigned logical = u32(mat->permutation + 4u * oc);
+            const uint32_t equalizer = u32(mat->equalizer + 4u * oc);
+            const int64_t product = (int64_t)accum[oc] * equalizer;
+            const int64_t value = exponent <= 40
+                ? round_even_shift(product, 40 - exponent)
+                : product * (INT64_C(1) << (exponent - 40));
+            out[logical] = bounded(value);
+        }
     }
 }
 
@@ -826,22 +871,65 @@ int c12_qwen_set_device(qwen_reference *m, const c12_qwen_device *ops, uint32_t 
     return 0;
 }
 
-static void apply_partials(const matrix *mat, const activation *input, const int32_t *partials,
+#if C17_NEON && !defined(__AARCH64EB__)
+static inline int64x2_t rescale_dots2(int32x2_t dot, uint32x2_t weights, uint32_t scale)
+{
+    const uint64x2_t mag = vmull_u32(vreinterpret_u32_s32(vabs_s32(dot)), weights);
+    const uint32x2_t hi = vshrn_n_u64(mag, 24);
+    const uint32x2_t lo = vand_u32(vmovn_u64(mag), vdup_n_u32(Q24 - 1));
+    const uint64x2_t rem = vrshrq_n_u64(vmull_n_u32(lo, scale), 24);
+    const int64x2_t positive = vreinterpretq_s64_u64(vmlal_n_u32(rem, hi, scale));
+    return vbslq_s64(vcltq_s64(vmovl_s32(dot), vdupq_n_s64(0)), vnegq_s64(positive), positive);
+}
+#endif
+
+static void sum_partial_row(int64_t *acc, const int32_t *dot, const uint8_t *weights,
+                            unsigned width, int grouped, int32_t scale)
+{
+    unsigned i = 0;
+#if C17_NEON && !defined(__AARCH64EB__)
+    if (grouped && scale >= 0) {
+        for (; i + 4 <= width; i += 4) {
+            const int32x4_t d = vld1q_s32(dot + i);
+            /* Raw G64/G128 W4/W8 dots from the projection ABI are
+               bounded by 2^21, so the split quotient fits u32. */
+            const uint32x4_t w = vreinterpretq_u32_u8(vld1q_u8(weights + i * 4u));
+            const int64x2_t lo = rescale_dots2(vget_low_s32(d), vget_low_u32(w), (uint32_t)scale);
+            const int64x2_t hi = rescale_dots2(vget_high_s32(d), vget_high_u32(w), (uint32_t)scale);
+            vst1q_s64(acc + i, vaddq_s64(vld1q_s64(acc + i), lo));
+            vst1q_s64(acc + i + 2, vaddq_s64(vld1q_s64(acc + i + 2), hi));
+        }
+    }
+#endif
+    for (; i < width; ++i) {
+        const int64_t product = (int64_t)dot[i] * u32(weights + i * 4u);
+        acc[i] += grouped ? rescale_q24(product, scale) : product;
+    }
+}
+
+static void apply_partials(qwen_reference *m, const matrix *mat, const activation *input, const int32_t *partials,
                            unsigned first, unsigned count, int32_t *output)
 {
+    const uint64_t begin = c18c_stamp(m->profile_enabled);
     const unsigned groups = mat->inputs / mat->group;
-    for (unsigned c = 0; c < count; ++c) {
-        int64_t sum = 0;
+    enum { EPILOGUE_BLOCK = 128 };
+    for (unsigned base = 0; base < count; base += EPILOGUE_BLOCK) {
+        const unsigned width = count - base < EPILOGUE_BLOCK ? count - base : EPILOGUE_BLOCK;
+        int64_t accum[EPILOGUE_BLOCK] = {0};
         for (unsigned g = 0; g < groups; ++g) {
-            const size_t at = (size_t)g * mat->outputs + first + c;
-            int64_t value = (int64_t)partials[(size_t)g * count + c] * u32(mat->scale + 4 * at);
-            sum += input->grouped ? rescale_q24(value, input->groups[g]) : value;
+            const size_t at = (size_t)g * mat->outputs + first + base;
+            sum_partial_row(accum, partials + (size_t)g * count + base, mat->scale + 4 * at,
+                            width, input->grouped, input->grouped ? input->groups[g] : 1);
         }
-        int64_t value = input->grouped ? sum : rescale_q24(sum, input->scale);
-        if (mat->bias)
-            value += s32(mat->bias + 4 * (first + c));
-        output[first + c] = bounded(value);
+        for (unsigned c = 0; c < width; ++c) {
+            int64_t value = input->grouped ? accum[c] : rescale_q24(accum[c], input->scale);
+            const unsigned at = first + base + c;
+            if (mat->bias)
+                value += s32(mat->bias + 4 * at);
+            output[at] = bounded(value);
+        }
     }
+    c18c_add(&m->profile.raw_ns, begin);
 }
 
 static int block16_reduce(qwen_reference *m, const matrix *const *mat, const activation *input,
@@ -877,6 +965,7 @@ static int block16_wide(qwen_reference *m, const matrix *const *mat, const activ
     }
     if (m->c12_device.project_block16_wide(m->c12_device.ctx, jobs, count, m->group, rows, grouped))
         return -1;
+    const uint64_t begin = c18c_stamp(m->profile_enabled);
     for (unsigned i = 0; i < count; ++i) {
         const unsigned n = mat[i]->outputs, passes = mat[i]->fine ? 2 : 1;
         for (unsigned row = 0; row < rows; ++row) {
@@ -884,21 +973,39 @@ static int block16_wide(qwen_reference *m, const matrix *const *mat, const activ
             uint16_t coefficients[2 * (QWEN_INTER / 16) * (QWEN_HIDDEN / 64)];
             int32_t accumulated[QWEN_INTER] = {0};
             block16_coefficients(mat[i], input + row, units, coefficients);
-            for (unsigned p = 0; p < n / 16; ++p) {
-                const unsigned c = p * 16, first = c / C16_GROUPED_COLS * C16_GROUPED_COLS;
-                const unsigned width = n - first < C16_GROUPED_COLS ? n - first : C16_GROUPED_COLS;
-                const unsigned at = first * rows + row * width + c - first;
-                for (unsigned g = 0; g < groups; ++g)
-                    for (unsigned pass = 0; pass < passes; ++pass) {
-                        const int32_t *dot = jobs[i].partials + ((pass * groups + g) * n * rows + at);
-                        const unsigned coef = coefficients[(p * groups + g) * passes + pass];
-                        for (unsigned lane = 0; lane < 16; ++lane)
-                            accumulated[c + lane] += (int32_t)round_even((int64_t)dot[lane] * coef, 256);
-                    }
+            if (rows == 1) {
+                /* Decode results are group-major. Keep a 512-channel
+                   accumulator block hot while streaming each group row. */
+                enum { PANEL_BLOCK = 32 };
+                const unsigned panels = n / 16;
+                for (unsigned first = 0; first < panels; first += PANEL_BLOCK) {
+                    const unsigned end = panels - first < PANEL_BLOCK ? panels : first + PANEL_BLOCK;
+                    for (unsigned g = 0; g < groups; ++g)
+                        for (unsigned pass = 0; pass < passes; ++pass) {
+                            const int32_t *dots = jobs[i].partials + (pass * groups + g) * n;
+                            for (unsigned panel = first; panel < end; ++panel) {
+                                const unsigned coef = coefficients[(panel * groups + g) * passes + pass];
+                                accumulate_block16(accumulated + panel * 16, dots + panel * 16, coef);
+                            }
+                        }
+                }
+            } else {
+                for (unsigned panel = 0; panel < n / 16; ++panel) {
+                    const unsigned c = panel * 16, first = c / C16_GROUPED_COLS * C16_GROUPED_COLS;
+                    const unsigned width = n - first < C16_GROUPED_COLS ? n - first : C16_GROUPED_COLS;
+                    const unsigned at = first * rows + row * width + c - first;
+                    for (unsigned g = 0; g < groups; ++g)
+                        for (unsigned pass = 0; pass < passes; ++pass) {
+                            const int32_t *dots = jobs[i].partials + (pass * groups + g) * n * rows + at;
+                            const unsigned coef = coefficients[(panel * groups + g) * passes + pass];
+                            accumulate_block16(accumulated + c, dots, coef);
+                        }
+                }
             }
             block16_finish(mat[i], accumulated, units, out[i] + row * n);
         }
     }
+    c18c_add(&m->profile.block16_ns, begin);
     return 0;
 }
 
@@ -938,7 +1045,7 @@ static int project_q16(qwen_reference *m, const matrix *mat, const activation *i
             m->c12_device.project(m->c12_device.ctx, packed, count, mat->inputs,
                                   mat->group, mat->bits, input->a8, m->c12_partials))
             return -1;
-        apply_partials(mat, input, m->c12_partials, first, count, output);
+        apply_partials(m, mat, input, m->c12_partials, first, count, output);
     }
     return 0;
 }
@@ -962,7 +1069,7 @@ static int project_parallel(qwen_reference *m, const activation *input, unsigned
     if (m->c12_device.project_parallel(m->c12_device.ctx, jobs, count, m->group, input->a8))
         return -1;
     for (unsigned i = 0; i < count; ++i)
-        apply_partials(weights[i], input, jobs[i].partials, 0, jobs[i].rows, outputs[i]);
+        apply_partials(m, weights[i], input, jobs[i].partials, 0, jobs[i].rows, outputs[i]);
     return 0;
 }
 
@@ -1041,14 +1148,17 @@ static const int32_t *process_q16(qwen_reference *m, unsigned token, int logits)
     const uint8_t *rope = m->rope + (size_t)m->position * QWEN_HEAD_DIM * 4;
     for (unsigned i = 0; i < QWEN_LAYERS; ++i) {
         const block *b = m->layer + i;
+        uint64_t begin = c18c_stamp(m->profile_enabled);
         rms(m->x, b->rms_in, m->norm);
         if (i == 0 && m->vectors)
             captured_norm(m->vectors, 0, m->x, m->norm);
         quantize_q16(m, &input, m->norm, QWEN_HIDDEN);
+        c18c_add(&m->profile.norm_quant_ns, begin);
         const matrix *const qkv[] = {&b->q, &b->k, &b->v};
         int32_t *const outputs[] = {m->q, m->k, m->v};
         if (project_parallel(m, &input, i, qkv, outputs, 3))
             return NULL;
+        begin = c18c_stamp(m->profile_enabled);
         if (i == 0 && m->capture)
             captured_qk(m->capture->before, m->q, m->k);
         if (m->c12_device.rope && (m->c12_hardware_layers & (UINT32_C(1) << i))) {
@@ -1074,25 +1184,30 @@ static const int32_t *process_q16(qwen_reference *m, unsigned token, int logits)
         }
         causal_attention(m, keys, values);
         quantize_q16(m, &input, m->mix, QWEN_HIDDEN);
+        c18c_add(&m->profile.attention_ns, begin);
         if (project_q16(m, &b->o, &input, m->norm, i))
             return NULL;
         if (add_residual(m, i))
             return NULL;
 
+        begin = c18c_stamp(m->profile_enabled);
         rms(m->x, b->rms_ffn, m->norm);
         if (i == 0 && m->vectors)
             captured_norm(m->vectors, 1, m->x, m->norm);
         quantize_q16(m, &input, m->norm, QWEN_HIDDEN);
+        c18c_add(&m->profile.norm_quant_ns, begin);
         if (project_gate_up(m, b, &input, i))
             return NULL;
         if (i == 0 && m->vectors) {
             memcpy(m->vectors->gate, m->gate, sizeof(m->gate));
             memcpy(m->vectors->up, m->up, sizeof(m->up));
         }
+        begin = c18c_stamp(m->profile_enabled);
         swiglu(m->gate, m->up, m->exp);
         if (i == 0 && m->vectors)
             memcpy(m->vectors->swiglu, m->gate, sizeof(m->gate));
         quantize_q16(m, &input, m->gate, QWEN_INTER);
+        c18c_add(&m->profile.swiglu_ns, begin);
         if (project_q16(m, &b->down, &input, m->norm, i))
             return NULL;
         if (add_residual(m, i))
@@ -1107,6 +1222,11 @@ static const int32_t *process_q16(qwen_reference *m, unsigned token, int logits)
         return NULL;
     ++m->position;
     return m->logits;
+}
+
+c18c_qwen_profile c12_qwen_cpu_profile(const qwen_reference *m)
+{
+    return m ? m->profile : (c18c_qwen_profile){0};
 }
 
 #ifdef YSYX_C11B_NATIVE
@@ -1147,8 +1267,7 @@ static int block16_prefill(qwen_reference *m, const matrix *mat, prefill_work *w
             for (unsigned chunk = 0; chunk < chunks; ++chunk) {
                 const unsigned idx = panel * chunks + chunk;
                 const int32_t *dot = m->c12_partials + (idx * rows + row) * 16;
-                for (unsigned i = 0; i < 16; ++i)
-                    accum[panel * 16 + i] += (int32_t)round_even((int64_t)dot[i] * coeffs[idx], 256);
+                accumulate_block16(accum + panel * 16, dot, coeffs[idx]);
             }
         block16_finish(mat, accum, units, output + row * mat->outputs);
     }

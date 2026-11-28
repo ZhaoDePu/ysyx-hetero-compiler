@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "c11_qwen_bpe.h"
 #include "c17_simd.h"
+#include "c18c_profile.h"
 #include "z15_exec_option.h"
 #include "c12_qwen_ref.h"
 #ifdef YSYX_C11B_NATIVE
@@ -177,6 +178,7 @@ static int turn(session *chat, const char *prompt, const options *o, FILE *csv)
     const double prefill = seconds() - start;
 
     const double begin = seconds();
+    const int profile = o->trace_steps && c18c_profile_enabled();
     unsigned generated = 0;
     for (; generated < limit; ++generated) {
         const unsigned id = best(logits, generated < o->min_steps);
@@ -186,6 +188,7 @@ static int turn(session *chat, const char *prompt, const options *o, FILE *csv)
         const char *piece = qwen_bpe_piece(chat->bpe, id, &bytes);
         if (!piece || fwrite(piece, 1, bytes, stdout) != bytes || fflush(stdout))
             return -1;
+        const c18c_qwen_profile cpu_before = profile ? c12_qwen_cpu_profile(chat->model) : (c18c_qwen_profile){0};
         const double step_start = o->trace_steps ? seconds() : 0;
         const double cpu_start = o->trace_steps ? clock_seconds(CLOCK_THREAD_CPUTIME_ID) : 0;
 #ifdef YSYX_C11B_NATIVE
@@ -248,6 +251,25 @@ static int turn(session *chat, const char *prompt, const options *o, FILE *csv)
                 fprintf(stderr, " host_read_bytes=%" PRIu64, read_bytes);
             }
 #endif
+            if (profile) {
+                const c18c_qwen_profile cpu_after = c12_qwen_cpu_profile(chat->model);
+                fprintf(stderr, " arm_raw_ms=%.3f arm_block16_ms=%.3f arm_norm_quant_ms=%.3f"
+                        " arm_attention_ms=%.3f arm_swiglu_ms=%.3f",
+                        (cpu_after.raw_ns - cpu_before.raw_ns) / 1e6,
+                        (cpu_after.block16_ns - cpu_before.block16_ns) / 1e6,
+                        (cpu_after.norm_quant_ns - cpu_before.norm_quant_ns) / 1e6,
+                        (cpu_after.attention_ns - cpu_before.attention_ns) / 1e6,
+                        (cpu_after.swiglu_ns - cpu_before.swiglu_ns) / 1e6);
+#ifdef YSYX_C11B_NATIVE
+                const valence_submission_stats io = c11b_z15_submission_stats(chat->device);
+                fprintf(stderr, " host_ddr_read_ms=%.3f host_ddr_write_ms=%.3f"
+                        " host_cache_sync_ms=%.3f host_cmdq_ms=%.3f",
+                        (io.ddr_read_ns - submit_before.ddr_read_ns) / 1e6,
+                        (io.ddr_write_ns - submit_before.ddr_write_ns) / 1e6,
+                        (io.cache_sync_ns - submit_before.cache_sync_ns) / 1e6,
+                        (io.cmdq_ns - submit_before.cmdq_ns) / 1e6);
+#endif
+            }
             fputc('\n', stderr);
         }
     }

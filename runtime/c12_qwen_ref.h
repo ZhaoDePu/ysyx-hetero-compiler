@@ -49,6 +49,12 @@ typedef struct {
     int (*project_block16_pair)(void *, const valence_block16_projection *, unsigned, const int8_t *);
 } c12_qwen_device;
 
+typedef struct {
+    uint64_t raw_ns, block16_ns, norm_quant_ns, attention_ns, swiglu_ns;
+} c18c_qwen_profile;
+
+c18c_qwen_profile c12_qwen_cpu_profile(const qwen_reference *);
+
 const int32_t *c16_qwen_prefill(qwen_reference *, const uint32_t *, unsigned);
 int c14_qwen_block16(const qwen_reference *);
 int c12_qwen_mixed(const qwen_reference *);

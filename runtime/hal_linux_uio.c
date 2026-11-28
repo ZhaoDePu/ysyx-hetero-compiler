@@ -3,6 +3,7 @@
 #include "ysyx_rt.h"
 #include "z15_regs.h"
 #include "z15_cmdq.h"
+#include "include/valence_cbuf_uapi.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -12,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -22,7 +24,7 @@ typedef struct {
     int control_fd, dma_fd;
     void *control, *ddr;
     size_t page;
-    int noncached_ddr, scalar_ddr;
+    int noncached_ddr, scalar_ddr, cached_cbuf;
     int ext_probed;
     uint32_t ext_version, cap_flags;
 } linux_hal_t;
@@ -159,6 +161,11 @@ static int ddr_write(void *ctx, uint32_t offset, const void *input, size_t lengt
     const uint8_t *data = input;
     if (!allowed_ddr(offset, length))
         return -1;
+    if (hal->cached_cbuf) {
+        if (length)
+            memcpy((uint8_t *)hal->ddr + offset, input, length);
+        return 0;
+    }
     volatile uint8_t *ddr = hal->ddr;
     size_t i = 0;
     while (i < length && ((offset + i) & 3u)) {
@@ -209,6 +216,11 @@ static int ddr_read(void *ctx, uint32_t offset, void *output, size_t length)
     uint8_t *data = output;
     if (!allowed_ddr(offset, length))
         return -1;
+    if (hal->cached_cbuf) {
+        if (length)
+            memcpy(output, (const uint8_t *)hal->ddr + offset, length);
+        return 0;
+    }
     volatile const uint8_t *ddr = hal->ddr;
     ordered();
     size_t i = 0;
@@ -251,6 +263,15 @@ static int ddr_read(void *ctx, uint32_t offset, void *output, size_t length)
     return 0;
 }
 
+static int cbuf_ioctl(int fd, unsigned long request, void *arg)
+{
+    int rc;
+    do {
+        rc = ioctl(fd, request, arg);
+    } while (rc < 0 && errno == EINTR);
+    return rc;
+}
+
 static int cache_sync(void *ctx, uint32_t offset, size_t length, int for_host)
 {
     linux_hal_t *hal = ctx;
@@ -258,6 +279,14 @@ static int cache_sync(void *ctx, uint32_t offset, size_t length, int for_host)
         return -1;
     if (!length)
         return 0;
+    if (hal->cached_cbuf) {
+        if (for_host != YSYX_SYNC_FOR_HOST && for_host != YSYX_SYNC_FOR_DEVICE)
+            return -1;
+        struct valence_cbuf_sync request = {.offset = offset, .length = length};
+        const unsigned long command = for_host == YSYX_SYNC_FOR_HOST ?
+            VALENCE_CBUF_IOC_SYNC_FOR_CPU : VALENCE_CBUF_IOC_SYNC_FOR_DEVICE;
+        return cbuf_ioctl(hal->dma_fd, command, &request);
+    }
     if (hal->noncached_ddr) {
         ordered();
         return 0;
@@ -399,11 +428,41 @@ static int device_path(char output[MAX_PATH], const char *specified, int dma)
     return best && !tied ? 0 : -1;
 }
 
+/* Probe under the shared control UIO lock, before opening any DDR UIO.
+   The kernel driver owns alias exclusion for its physical reservation. */
+static int open_cbuf(linux_hal_t *hal, const char **reason)
+{
+    hal->dma_fd = open(VALENCE_CBUF_DEV_PATH, O_RDWR | O_CLOEXEC);
+    if (hal->dma_fd < 0) {
+        *reason = "cannot open /dev/valence_cbuf";
+        return errno == ENOENT || errno == ENODEV || errno == ENXIO ? 1 : -1;
+    }
+    struct valence_cbuf_info info = {0};
+    if (cbuf_ioctl(hal->dma_fd, VALENCE_CBUF_IOC_GET_INFO, &info) ||
+        info.abi_version != VALENCE_CBUF_ABI_VER ||
+        info.phys_base != Z15_POOL_BASE || info.pool_size != Z15_POOL_SIZE ||
+        info.cacheline_bytes != 64u) {
+        *reason = "valence_cbuf ABI v1, physical pool or cache line mismatch";
+        return -1;
+    }
+    hal->cached_cbuf = 1;
+    return 0;
+}
+
 int ysyx_hal_linux_open(ysyx_hal_t *out, const char *control_uio, const char *dma_uio, const char **error)
 {
     char control[MAX_PATH], dma[MAX_PATH];
     const char *reason = "Z15 sysfs UIO name or map0 physical range does not match";
-    if (device_path(control, control_uio, 0) || device_path(dma, dma_uio, 1))
+    const char *mode = getenv("YSYX_DDR_BACKEND");
+    const int node_requested = dma_uio && !strcmp(dma_uio, VALENCE_CBUF_DEV_PATH);
+    const int force_cbuf = node_requested || (mode && !strcmp(mode, "cbuf"));
+    const int force_uio = mode && !strcmp(mode, "uio");
+    if ((mode && strcmp(mode, "auto") && !force_uio && strcmp(mode, "cbuf")) ||
+        (force_cbuf && (force_uio || (dma_uio && !node_requested)))) {
+        reason = "conflicting DDR selection, use YSYX_DDR_BACKEND=auto|uio|cbuf";
+        goto failed;
+    }
+    if (device_path(control, control_uio, 0))
         goto failed;
     long page = sysconf(_SC_PAGESIZE);
     if (page < 1) {
@@ -416,17 +475,29 @@ int ysyx_hal_linux_open(ysyx_hal_t *out, const char *control_uio, const char *dm
         goto failed;
     }
     *hal = (linux_hal_t){.control_fd = -1, .dma_fd = -1, .control = MAP_FAILED,
-                       .ddr = MAP_FAILED, .page = (size_t)page, .noncached_ddr = physical_generic_uio(dma),
+                       .ddr = MAP_FAILED, .page = (size_t)page,
                        .scalar_ddr = ddr_scalar_requested()};
     hal->control_fd = open(control, O_RDWR | O_SYNC | O_CLOEXEC);
     if (hal->control_fd < 0 || flock(hal->control_fd, LOCK_EX | LOCK_NB)) {
         reason = "cannot open or exclusively lock Z15 control UIO";
         goto close_failed;
     }
-    hal->dma_fd = open(dma, O_RDWR | O_SYNC | O_CLOEXEC);
-    if (hal->dma_fd < 0) {
-        reason = "cannot open reserved Z15 DDR UIO";
-        goto close_failed;
+    if (!force_uio && (!dma_uio || force_cbuf)) {
+        const int opened = open_cbuf(hal, &reason);
+        if (opened < 0 || (opened && force_cbuf))
+            goto close_failed;
+    }
+    if (!hal->cached_cbuf) {
+        if (device_path(dma, dma_uio, 1)) {
+            reason = "Z15 DDR UIO map0 physical range does not match";
+            goto close_failed;
+        }
+        hal->noncached_ddr = physical_generic_uio(dma);
+        hal->dma_fd = open(dma, O_RDWR | O_SYNC | O_CLOEXEC);
+        if (hal->dma_fd < 0) {
+            reason = "cannot open reserved Z15 DDR UIO";
+            goto close_failed;
+        }
     }
     hal->control = mmap(NULL, Z15_REGISTER_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, hal->control_fd, 0);
     hal->ddr = mmap(NULL, Z15_POOL_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, hal->dma_fd, 0);
@@ -434,6 +505,8 @@ int ysyx_hal_linux_open(ysyx_hal_t *out, const char *control_uio, const char *dm
         reason = "cannot mmap the Z15 control aperture or DDR pool";
         goto close_failed;
     }
+    if (hal->cached_cbuf)
+        fprintf(stderr, "Z15 DDR backend=valence_cbuf abi=1 cacheline=64\n");
     *out = (ysyx_hal_t){hal, mmio_read, mmio_write, ddr_write, ddr_read, cache_sync, NULL, close_uio};
     return 0;
 
