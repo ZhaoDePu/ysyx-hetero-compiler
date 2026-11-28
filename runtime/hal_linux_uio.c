@@ -3,6 +3,7 @@
 #include "ysyx_rt.h"
 #include "z15_regs.h"
 #include "z15_cmdq.h"
+#include "z15_dualhp.h"
 #include "include/valence_cbuf_uapi.h"
 
 #include <ctype.h>
@@ -507,7 +508,10 @@ int ysyx_hal_linux_open(ysyx_hal_t *out, const char *control_uio, const char *dm
     }
     if (hal->cached_cbuf)
         fprintf(stderr, "Z15 DDR backend=valence_cbuf abi=1 cacheline=64\n");
-    *out = (ysyx_hal_t){hal, mmio_read, mmio_write, ddr_write, ddr_read, cache_sync, NULL, close_uio};
+    ysyx_hal_t session = {hal, mmio_read, mmio_write, ddr_write, ddr_read, cache_sync, NULL, close_uio};
+    if (z15_dualhp_attach(&session, 0, &reason))
+        goto close_failed;
+    *out = session;
     return 0;
 
 close_failed:

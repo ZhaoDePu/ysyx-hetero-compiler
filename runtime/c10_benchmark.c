@@ -1,6 +1,7 @@
 /* Frozen Z15 C10 fixture benchmark. Stdout is CSV except for probe modes. */
 #define _POSIX_C_SOURCE 200809L
 #include "z15_exec_option.h"
+#include "z15_dualhp.h"
 #include "c10_session.h"
 #include "hal_reference_c6.h"
 #include "z15_regs.h"
@@ -604,7 +605,7 @@ int main(int argc, char **argv)
     if (parse(argv, argc, &options)) {
         fputs("usage: z15_c10_benchmark --case DIR [--backend linux|reference|verilator]\n"
               "       [--frames N] [--fixture ID] [--freq-profile 125_100|200_150]\n"
-              "       [--target step2|p17] [--exec-mode auto|cmdq|mmio] [--exec-stats]\n"
+              "       [--target step2|p17] [--exec-mode auto|p20a-tma|p20a-coalesced|cmdq|mmio] [--dual-hp off|auto|on|stripe4k] [--exec-stats]\n"
               "       [--uio-control ID] [--uio-dma ID]\n"
               "       z15_c10_benchmark --probe|--self-test|--detect-clock [--backend linux]\n"
               "       z15_c10_benchmark --reject YHB EXPECTED_ERROR\n", stderr);
@@ -623,7 +624,10 @@ int main(int argc, char **argv)
         rc = benchmark(&options, &hal);
     else if (!rc && options.scan_clock)
         rc = detect_clock(&hal);
-    if (hal.close)
+    if (hal.close) {
+        if (z15_dualhp_finish(&hal))
+            rc = -1;
         hal.close(hal.ctx);
+    }
     return rc ? 1 : 0;
 }

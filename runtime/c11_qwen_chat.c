@@ -2,6 +2,7 @@
 #include "c11_qwen_bpe.h"
 #include "c17_simd.h"
 #include "c18c_profile.h"
+#include "z15_dualhp.h"
 #include "z15_exec_option.h"
 #include "c12_qwen_ref.h"
 #ifdef YSYX_C11B_NATIVE
@@ -154,6 +155,9 @@ static int turn(session *chat, const char *prompt, const options *o, FILE *csv)
     const int32_t *logits = NULL;
 #ifdef YSYX_C11B_NATIVE
     ysyx_stats_t before;
+    z15_hp1_stats hp1_before, hp1_after;
+    if (o->trace_steps && z15_dualhp_stats(&chat->hal, &hp1_before))
+        return -1;
     uint64_t vpu_before = 0;
     if (chat->device) {
         if (c11b_z15_stats(chat->device, &before))
@@ -176,6 +180,14 @@ static int turn(session *chat, const char *prompt, const options *o, FILE *csv)
         return -1;
 #endif
     const double prefill = seconds() - start;
+#ifdef YSYX_C11B_NATIVE
+    if (o->trace_steps) {
+        if (z15_dualhp_stats(&chat->hal, &hp1_after))
+            return -1;
+        if (hp1_after.mode)
+            z15_dualhp_report(stderr, "prefill", &hp1_before, &hp1_after);
+    }
+#endif
 
     const double begin = seconds();
     const int profile = o->trace_steps && c18c_profile_enabled();
@@ -249,6 +261,17 @@ static int turn(session *chat, const char *prompt, const options *o, FILE *csv)
                             names[i], bytes, names[i], calls);
                 }
                 fprintf(stderr, " host_read_bytes=%" PRIu64, read_bytes);
+                if (z15_dualhp_stats(&chat->hal, &hp1_before))
+                    return -1;
+                if (hp1_before.mode) {
+                    const uint32_t rd = hp1_before.reads - hp1_after.reads;
+                    const uint32_t wr = hp1_before.writes - hp1_after.writes;
+                    fprintf(stderr, " dual_hp_mode=%" PRIu32 " hp1_read_beats=%" PRIu32
+                                    " hp1_write_beats=%" PRIu32 " hp1_errors=%" PRIu32
+                                    " hp1_bytes=%" PRIu64,
+                            hp1_before.mode, rd, wr, hp1_before.errors, ((uint64_t)rd + wr) * 32u);
+                    hp1_after = hp1_before;
+                }
             }
 #endif
             if (profile) {
@@ -572,7 +595,7 @@ int main(int argc, char **argv)
     static const char help[] =
 #ifdef YSYX_C11B_NATIVE
          "z15_qwen25_chat --weights FILE --tokenizer FILE [--backend cpu|z15|cmdq-reference] "
-        "[--kv-bits 4|8 (C12 default: 8)] [--target step2|p17|auto] [--fallback-weights FILE] [--exec-mode auto|p18b|p19a|cmdq|mmio] [--exec-stats] [--mmio-profile v1|turbo] [--mode verify --token-id ID --golden FILE]\n"
+        "[--kv-bits 4|8 (C12 default: 8)] [--target step2|p17|auto] [--fallback-weights FILE] [--exec-mode auto|p18b|p19a|p20a-tma|p20a-coalesced|cmdq|mmio] [--dual-hp off|auto|on|stripe4k] [--exec-stats] [--mmio-profile v1|turbo] [--mode verify --token-id ID --golden FILE]\n"
         "Chat and bench options: "
 #else
         "ysyx_qwen_chat --weights FILE --tokenizer FILE [--backend sim] "
@@ -645,8 +668,11 @@ int main(int argc, char **argv)
     }
 #ifdef YSYX_C11B_NATIVE
     c11b_z15_close(chat.device);
-    if (chat.hal.close)
+    if (chat.hal.close) {
+        if (z15_dualhp_finish(&chat.hal))
+            rc = 1;
         chat.hal.close(chat.hal.ctx);
+    }
 #endif
     qwen_reference_close(chat.model);
     qwen_bpe_close(chat.bpe);

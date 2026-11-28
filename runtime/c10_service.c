@@ -2,6 +2,7 @@
 #define _FILE_OFFSET_BITS 64
 
 #include "z15_exec_option.h"
+#include "z15_dualhp.h"
 #include "c10_pixels.h"
 #include "c10_session.h"
 #include "c10_v4l2.h"
@@ -60,6 +61,11 @@ static void stop(int sig)
     stopping = 1;
 }
 
+static int service_stopping(void)
+{
+    return stopping || z15_dualhp_interrupted();
+}
+
 static uint64_t now_ns(void)
 {
     struct timespec t = {0};
@@ -106,7 +112,7 @@ static void putfloat(uint8_t *ptr, float value)
 /* Nonblocking listener wait also gives SIGTERM a bounded shutdown time. */
 static int accept_client(int listener, int waiting_viewer)
 {
-    while (!stopping) {
+    while (!service_stopping()) {
         struct pollfd pfd[] = { { .fd = listener, .events = POLLIN },
                                 { .fd = waiting_viewer, .events = POLLIN } };
         int ready = poll(pfd, 2, 1000);
@@ -158,7 +164,7 @@ static int listen_at(const char *ip, unsigned port)
 
 static int recv_exact(int fd, uint8_t *buffer, size_t size)
 {
-    while (!stopping && size) {
+    while (!service_stopping() && size) {
         ssize_t n = recv(fd, buffer, size, 0);
         if (n < 0 && errno == EINTR)
             continue;
@@ -172,7 +178,7 @@ static int recv_exact(int fd, uint8_t *buffer, size_t size)
 
 static int send_exact(int fd, const uint8_t *buffer, size_t size)
 {
-    while (!stopping && size) {
+    while (!service_stopping() && size) {
         ssize_t n = send(fd, buffer, size, MSG_NOSIGNAL);
         if (n < 0 && errno == EINTR)
             continue;
@@ -369,7 +375,7 @@ static int recorded_frame(service *s, const settings *o)
 static int stream(service *s, const settings *o, int viewer, int input, previous_frame *prev)
 {
     int camera = (o->mode & MODE_V4L2) != 0;
-    while (!stopping) {
+    while (!service_stopping()) {
         wire_image image;
         unsigned width = o->width, height = o->height;
         uint64_t start = now_ns();
@@ -615,7 +621,7 @@ int main(int argc, char **argv)
         "[--device /dev/video0 --width 640 --height 480 --fps 30] "
         "[--freq-profile 125_100|200_150] [--live | --verify --golden DIRECTORY] "
         "[--csv PATH] [--frames N] [--bind IPv4 --port 9000 --in-port 9001] "
-        "[--target step2|p17] [--exec-mode auto|cmdq|mmio] [--exec-stats] "
+        "[--target step2|p17] [--exec-mode auto|p20a-coalesced|cmdq|mmio] [--dual-hp off|auto|on|stripe4k] [--exec-stats] "
         "[--sim] [--recorded-yuyv FILE]\n"
         "--golden loads DIRECTORY/<sequence>.heads.bin (176400 raw bytes per frame).\n";
     settings o;
@@ -639,7 +645,7 @@ int main(int argc, char **argv)
         return 1;
     }
     int status = 0;
-    while (!stopping && !status) {
+    while (!service_stopping() && !status) {
         int viewer = accept_client(s.output_listener, -1);
         if (viewer < 0) {
             status = -1;
@@ -654,6 +660,7 @@ int main(int argc, char **argv)
             close(input);
         close(viewer);
     }
+    const int stopped = service_stopping();
     close_service(&s);
-    return (!stopping && (status < 0 || (o.frames && prev.sequence < o.frames))) ? 1 : 0;
+    return (!stopped && (status < 0 || (o.frames && prev.sequence < o.frames))) ? 1 : 0;
 }

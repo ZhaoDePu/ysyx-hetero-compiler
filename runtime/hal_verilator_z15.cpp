@@ -1,4 +1,5 @@
 #include "ysyx_rt.h"
+#include "z15_dualhp.h"
 
 #define main frozen_board_regression_main
 #include "observed_rig.inc"
@@ -66,13 +67,31 @@ int sync_ddr(void *, uint32_t offset, size_t size, int)
 void observe(void *opaque, ysyx_observation_t *stats)
 {
     const Rig &rig = *static_cast<Rig *>(opaque);
-    *stats = {rig.transactions, rig.c2_dma, rig.c2_compute_dma, rig.c2_triple,
+    uint64_t transactions = rig.transactions;
+#ifdef YSYX_OBSERVE_DUAL_HP
+    transactions += rig.hp1_transactions;
+#endif
+    *stats = {transactions, rig.c2_dma, rig.c2_compute_dma, rig.c2_triple,
               rig.c2_gpu_clock, rig.c2_dma_gpu, rig.c2_dma_tensor};
 }
 
 void close_sim(void *opaque)
 {
     Rig *rig = static_cast<Rig *>(opaque);
+#ifdef YSYX_OBSERVE_DUAL_HP
+    fprintf(stderr, "C19_RTL_BUS dma_lt8k_desc=%llu dma_lt8k_bytes=%llu"
+                    " dma_ge8k_desc=%llu dma_ge8k_bytes=%llu"
+                    " axi_read_bytes=%llu axi_write_bytes=%llu axi_hp1_read_bytes=%llu"
+                    " axi_hp1_write_bytes=%llu simultaneous_read=%llu simultaneous_write=%llu"
+                    " slverr=%u hp1_errors=%u final_mode=%u\n",
+            (unsigned long long)rig->dma_counts[0], (unsigned long long)rig->dma_sizes[0],
+            (unsigned long long)rig->dma_counts[1], (unsigned long long)rig->dma_sizes[1],
+            (unsigned long long)rig->ddr_read_bytes, (unsigned long long)rig->ddr_write_bytes,
+            (unsigned long long)rig->hp1_read_bytes, (unsigned long long)rig->hp1_write_bytes,
+            (unsigned long long)rig->read_overlap, (unsigned long long)rig->write_overlap,
+            rig->lite_slverr, unsigned(rig->dut.rootp->z15_bd_axi_shell__DOT__implementation__DOT__hp1_errors),
+            unsigned(rig->dut.rootp->z15_bd_axi_shell__DOT__implementation__DOT__dual_hp_config));
+#endif
     rig->dut.final();
     delete rig;
 }
@@ -82,7 +101,12 @@ extern "C" int ysyx_hal_verilator_open(ysyx_hal_t *out, const char **error)
 {
     try {
         auto *rig = new Rig;
-        *out = {rig, read_word, write_word, write_ddr, read_ddr, sync_ddr, observe, close_sim};
+        ysyx_hal_t session = {rig, read_word, write_word, write_ddr, read_ddr, sync_ddr, observe, close_sim};
+        if (z15_dualhp_attach(&session, 1, error)) {
+            close_sim(rig);
+            return -1;
+        }
+        *out = session;
         return 0;
     } catch (const std::exception &cause) {
         fprintf(stderr, "Verilator setup: %s\n", cause.what());
@@ -94,5 +118,5 @@ extern "C" int ysyx_hal_verilator_open(ysyx_hal_t *out, const char **error)
 
 extern "C" uint64_t ysyx_verilator_tma_tensor(const ysyx_hal_t *hal)
 {
-    return static_cast<const Rig *>(hal->ctx)->c18_tma_tensor;
+    return static_cast<const Rig *>(z15_dualhp_raw(hal)->ctx)->c18_tma_tensor;
 }

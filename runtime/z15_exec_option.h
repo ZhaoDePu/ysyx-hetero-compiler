@@ -7,7 +7,7 @@
 
 static inline int z15_exec_option(int *argc, char **argv)
 {
-    const char *mode = NULL;
+    const char *mode = NULL, *dual_hp = NULL;
     int out = 1;
     for (int i = 1; i < *argc; ++i) {
         const char *arg = argv[i];
@@ -21,6 +21,18 @@ static inline int z15_exec_option(int *argc, char **argv)
                 return -1;
             continue;
         }
+        if (!strcmp(arg, "--dual-hp") || !strncmp(arg, "--dual-hp=", 10)) {
+            if (arg[9] == '=')
+                dual_hp = arg + 10;
+            else if (++i < *argc)
+                dual_hp = argv[i];
+            else
+                goto bad_hp;
+            if (strcmp(dual_hp, "off") && strcmp(dual_hp, "auto") &&
+                strcmp(dual_hp, "on") && strcmp(dual_hp, "stripe4k"))
+                goto bad_hp;
+            continue;
+        }
         if (!strcmp(arg, "--exec-mode")) {
             if (++i >= *argc)
                 goto bad;
@@ -32,16 +44,21 @@ static inline int z15_exec_option(int *argc, char **argv)
             continue;
         }
         if (strcmp(mode, "auto") && strcmp(mode, "cmdq") && strcmp(mode, "mmio") &&
-            strcmp(mode, "p18b") && strcmp(mode, "p19a"))
+            strcmp(mode, "p18b") && strcmp(mode, "p19a") && strcmp(mode, "p20a-tma") &&
+            strcmp(mode, "p20a-coalesced"))
             goto bad;
     }
-    if (mode && setenv("YSYX_EXEC_MODE", mode, 1))
+    if ((mode && setenv("YSYX_EXEC_MODE", mode, 1)) ||
+        (dual_hp && setenv("YSYX_DUAL_HP", dual_hp, 1)))
         return -1;
     argv[out] = NULL;
     *argc = out;
     return 0;
 bad:
-    fputs("--exec-mode requires auto, p18b, p19a, cmdq or mmio\n", stderr);
+    fputs("--exec-mode requires auto, p18b, p19a, p20a-tma, p20a-coalesced, cmdq or mmio\n", stderr);
+    return -1;
+bad_hp:
+    fputs("--dual-hp requires off, auto, on or stripe4k\n", stderr);
     return -1;
 }
 

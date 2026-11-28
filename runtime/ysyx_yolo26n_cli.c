@@ -162,7 +162,7 @@ int main(int argc, char **argv)
     return count < 0 ? 1 : 0;
 
 usage:
-    fprintf(stderr, "usage: %s MODEL (--rgb RGB320 | --ppm FRAME.ppm) [--conf FLOAT] [--npu-mhz MHz] [--sim] [--target p17] [--exec-mode auto|cmdq|mmio] [--exec-stats]\n",
+    fprintf(stderr, "usage: %s MODEL (--rgb RGB320 | --ppm FRAME.ppm) [--conf FLOAT] [--npu-mhz MHz] [--sim] [--target p17] [--exec-mode auto|p20a-coalesced|cmdq|mmio] [--dual-hp off|auto|on|stripe4k] [--exec-stats]\n",
             argv[0]);
     return 2;
 }

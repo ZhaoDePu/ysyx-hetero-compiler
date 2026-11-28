@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "z15_exec_option.h"
+#include "z15_dualhp.h"
 #include "ysyx_rt.h"
 #include "z15_regs.h"
 
@@ -66,7 +67,7 @@ static int write_file(const char *path, const void *data, size_t n)
 static void usage(FILE *f)
 {
     fputs("usage: ysyx_run PROGRAM.yhb [--backend linux|verilator]\n"
-          "       [--exec-mode auto|cmdq|mmio] [--exec-stats]\n"
+          "       [--exec-mode auto|p20a-coalesced|cmdq|mmio] [--dual-hp off|auto|on|stripe4k] [--exec-stats]\n"
           "       [--input tensor=file.bin] [--output tensor=file.bin] [--dump-stats] [--host-timing]\n"
           "       [--uio-control /dev/uioN|name] [--uio-dma /dev/uioN|name] [--inspect]\n"
           "       [--kv-script TSV_FILE]\n", f);
@@ -385,8 +386,11 @@ int ysyx_run_cli(int argc, char **argv, int simulation_available)
 done:
     if (status)
         fprintf(stderr, "ysyx_run: %s\n", error ? error : "unknown failure");
-    if (hal.close)
+    if (hal.close) {
+        if (z15_dualhp_finish(&hal))
+            status = 1;
         hal.close(hal.ctx);
+    }
     ysyx_program_close(program);
     free(data);
     for (size_t i = 0; i < ninputs; ++i) {

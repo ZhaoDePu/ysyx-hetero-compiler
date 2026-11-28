@@ -20,8 +20,10 @@ case "$kind" in
     rtl="$root/npu/z15-build"
     hal="$root/runtime/verilator/hal_verilator_z15.o"
     test -f "$hal"
+    dualhp="$root/runtime/verilator/z15_dualhp.o"
+    if [[ -f "$repo/deploy/z15_board_kit/source/z15_dualhp.c" || ! -f "$dualhp" ]]; then dualhp=; fi
     options=(CC=gcc AR=ar CPPFLAGS=-DYSYX_WITH_VERILATOR DEMO_LINK=g++ LDFLAGS=-pthread
-        "DEMO_LIBS=$hal $rtl/Vz15_bd_axi_shell__ALL.a $rtl/verilated.o $rtl/verilated_dpi.o $rtl/verilated_threads.o")
+        "DEMO_LIBS=$hal $dualhp $rtl/Vz15_bd_axi_shell__ALL.a $rtl/verilated.o $rtl/verilated_dpi.o $rtl/verilated_threads.o")
     ;;
   *) echo "expected x86, aarch64 or verilator" >&2; exit 2 ;;
 esac

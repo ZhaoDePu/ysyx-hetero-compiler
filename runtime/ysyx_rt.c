@@ -633,7 +633,7 @@ typedef struct {
     ysyx_stats_t *stats;
     const uint8_t *gpu_code;
     size_t gpu_code_bytes;
-    int gpu_upload_always, cooperative_poll;
+    int gpu_upload_always, cooperative_poll, coalesce_dma;
     z15_cmdq_plan *queue;
     uint32_t scale_index, scale_data, activation;
     uint32_t scales[512], acts[256];
@@ -863,7 +863,7 @@ static int finish_dma(run_t *run)
     return 0;
 }
 
-static int launch_dma(run_t *run, uint32_t index)
+static int launch_dma(run_t *run, uint32_t index, uint32_t bytes)
 {
     const uint8_t *move = record(run->program, MOVES, index);
     uint32_t out = get(move, 0) == DMA_STORE;
@@ -874,13 +874,13 @@ static int launch_dma(run_t *run, uint32_t index)
     if (write32(run, Z15_DMA_BASE, Z15_POOL_BASE) ||
         write32(run, Z15_DMA_OFFSET, get(move, 1)) ||
         write32(run, Z15_DMA_SCRATCH, get(move, 2)) ||
-        write32(run, Z15_DMA_BYTES, get(move, 3)) ||
+        write32(run, Z15_DMA_BYTES, bytes) ||
         write32(run, Z15_DMA_FLAGS, get(move, 4) | out) ||
         action(run, Z15_START_DMA))
         return -1;
     run->dma_index = index;
     ++run->stats->dma_operations;
-    run->stats->dma_bytes += get(move, 3);
+    run->stats->dma_bytes += bytes;
     return 0;
 }
 
@@ -1025,6 +1025,34 @@ static int attach(const ysyx_program_t *p, const ysyx_hal_t *hal, const ysyx_inp
     return 0;
 }
 
+/* With no live compute owner, an adjacent move can use the same descriptor
+   if only DMA fences separate the moves and both spans are contiguous. */
+static uint32_t dma_extent(run_t *run, uint32_t index, uint32_t *i, uint32_t end)
+{
+    const ysyx_program_t *p = run->program;
+    const uint8_t *first = record(p, MOVES, index);
+    const uint32_t scratch = get(first, 2), ddr = get(first, 1);
+    uint32_t bytes = get(first, 3);
+    if (!run->coalesce_dma || run->pending[0] != UINT32_MAX || run->pending[1] != UINT32_MAX)
+        return bytes;
+    for (uint32_t n = *i + 1; n < end; ++n) {
+        const uint8_t *command = record(p, COMMANDS, n);
+        const uint32_t op = get(command, 0);
+        if (op == WAIT_DMA)
+            continue;
+        if (op != DMA)
+            break;
+        const uint8_t *next = record(p, MOVES, get(command, 1));
+        if (get(next, 0) != get(first, 0) || get(next, 4) != get(first, 4) ||
+            get(next, 1) != ddr + bytes || get(next, 2) != scratch + bytes ||
+            scratch / Z15_HALF_BYTES != (get(next, 2) + get(next, 3) - 1) / Z15_HALF_BYTES)
+            break;
+        bytes += get(next, 3);
+        *i = n;
+    }
+    return bytes;
+}
+
 static int dispatch_range(run_t *run, uint32_t first, uint32_t end, const char **error)
 {
     for (uint32_t i = first; i < end; ++i) {
@@ -1039,10 +1067,12 @@ static int dispatch_range(run_t *run, uint32_t first, uint32_t end, const char *
             if (finish_stage(run, index))
                 return fail(error, "compute fence timed out or hardware reported a fault");
             break;
-        case DMA:
-            if (launch_dma(run, index))
+        case DMA: {
+            const uint32_t bytes = dma_extent(run, index, &i, end);
+            if (launch_dma(run, index, bytes))
                 return fail(error, "DMA submission failed");
             break;
+        }
         case WAIT_DMA:
             if (finish_dma(run))
                 return fail(error, "DMA fence timed out or hardware reported a fault");
@@ -1091,7 +1121,9 @@ static int record_range(const ysyx_program_t *p, z15_cmdq_plan **out, ysyx_stats
     z15_cmdq_plan *queue = z15_cmdq_create();
     if (!queue)
         return fail(error, "cannot allocate Z15 CMDQ recorder");
+    const char *mode = getenv("YSYX_EXEC_MODE");
     run_t run = {.program = p, .stats = stats, .queue = queue,
+                 .coalesce_dma = mode && !strcmp(mode, "p20a-coalesced"),
                  .pending = {UINT32_MAX, UINT32_MAX}, .dma_index = UINT32_MAX};
     for (unsigned i = 0; i < 512; ++i)
         run.scales[i] = UINT32_MAX;

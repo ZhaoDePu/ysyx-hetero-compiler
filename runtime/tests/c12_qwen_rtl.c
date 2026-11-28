@@ -1,6 +1,7 @@
 /* Replay real autoregressive input against a separate C99 reference. */
 #include "c12_qwen_ref.h"
 #include "c11b_qwen_z15_cmdq.h"
+#include "z15_dualhp.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -24,7 +25,9 @@ static int replay_step(qwen_reference *gold, qwen_reference *sim, c11b_z15 *dev,
 {
     c12_qwen_capture reference = {0}, observed = {0};
     ysyx_stats_t before, after;
-    if (c12_qwen_capture_layer(gold, layer, &reference) ||
+    z15_hp1_stats hp_before, hp_after;
+    if (z15_dualhp_stats(hal, &hp_before) ||
+        c12_qwen_capture_layer(gold, layer, &reference) ||
         c12_qwen_capture_layer(sim, layer, &observed) ||
         c11b_z15_stats(dev, &before))
         return -1;
@@ -43,6 +46,10 @@ static int replay_step(qwen_reference *gold, qwen_reference *sim, c11b_z15 *dev,
         fprintf(stderr, "Tensor mismatch layer=%u pos=%u token=%u\n", layer, pos, id);
         return -1;
     }
+    if (z15_dualhp_stats(hal, &hp_after))
+        return -1;
+    if (hp_after.mode)
+        z15_dualhp_report(stdout, is_decode ? "decode" : "prefill", &hp_before, &hp_after);
     *next = greedy(got);
     const valence_submission_stats after_submit = c11b_z15_submission_stats(dev);
     const z15_cmdq_stats queue_after = c11b_z15_queue_stats(dev);
@@ -139,8 +146,11 @@ done:
     if (rc)
         fprintf(stderr, "C12 frozen replay failed: %s\n", error ? error : "check inputs and AXI log");
     c11b_z15_close(dev);
-    if (hal.close)
+    if (hal.close) {
+        if (z15_dualhp_finish(&hal))
+            rc = 1;
         hal.close(hal.ctx);
+    }
     if (ids)
         fclose(ids);
     qwen_reference_close(cpu);

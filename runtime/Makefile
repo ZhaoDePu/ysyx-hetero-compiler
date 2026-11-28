@@ -19,7 +19,7 @@ $(OUT)/%.o: %.c ysyx_rt.h z15_regs.h | $(OUT)
 $(OUT)/libysyx_rt.a: $(OUT)/ysyx_rt.o $(OUT)/z15_cmdq.o
 	$(AR) rcs "$@" $^
 
-$(OUT)/ysyx_run: $(OUT)/ysyx_run.o $(OUT)/hal_linux_uio.o $(OUT)/libysyx_rt.a
+$(OUT)/ysyx_run: $(OUT)/ysyx_run.o $(OUT)/hal_linux_uio.o $(OUT)/z15_dualhp.o $(OUT)/libysyx_rt.a
 	$(CC) $(LDFLAGS) $^ $(LDLIBS) -o "$@"
 
 $(OUT)/test-z15-abi: tests/z15_abi.c $(OUT)/libysyx_rt.a
@@ -34,7 +34,7 @@ $(OUT)/hal_reference_c6.o $(OUT)/ysyx_yolo26n_api.o: hal_reference_c6.h
 $(OUT)/ysyx_yolo26n_api.o $(OUT)/ysyx_yolo26n_cli.o: yolo26n_target.h
 $(OUT)/yolo26n_post.o: CFLAGS += -ffp-contract=off
 
-$(OUT)/libysyx_yolo26n.a: $(addprefix $(OUT)/,ysyx_yolo26n_api.o yolo26n_post.o ysyx_rt.o z15_cmdq.o hal_linux_uio.o hal_reference_c6.o)
+$(OUT)/libysyx_yolo26n.a: $(addprefix $(OUT)/,ysyx_yolo26n_api.o yolo26n_post.o ysyx_rt.o z15_cmdq.o hal_linux_uio.o z15_dualhp.o hal_reference_c6.o)
 	$(AR) rcs "$@" $^
 
 $(OUT)/ysyx_yolo26n_cli: $(OUT)/ysyx_yolo26n_cli.o $(OUT)/libysyx_yolo26n.a
@@ -65,7 +65,7 @@ c10: $(OUT)/z15_c10_benchmark
 
 $(OUT)/c10_benchmark.o: c10_session.h c10_session_core.h hal_reference_c6.h
 
-$(OUT)/z15_c10_benchmark: $(addprefix $(OUT)/,c10_benchmark.o ysyx_rt.o z15_cmdq.o hal_linux_uio.o hal_reference_c6.o)
+$(OUT)/z15_c10_benchmark: $(addprefix $(OUT)/,c10_benchmark.o ysyx_rt.o z15_cmdq.o hal_linux_uio.o z15_dualhp.o hal_reference_c6.o)
 	$(CC) $(LDFLAGS) $^ $(LDLIBS) -lm -o "$@"
 
 .PHONY: c11-qwen
@@ -95,7 +95,7 @@ $(OUT)/c11b_qwen_ref.o: c11_qwen_ref.c c11_qwen_ref.h c12_qwen_ref.h c12_qwen_ca
 $(OUT)/c11b_qwen_chat.o: c11_qwen_chat.c c11b_qwen_z15_cmdq.h z15_cmdq.h hal_reference_c6.h z15_exec_option.h c11_qwen_ref.h c12_qwen_ref.h c11_qwen_bpe.h c11b_qwen_ops.h | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) -DYSYX_C11B_NATIVE -c "$<" -o "$@"
 
-$(OUT)/z15_qwen25_chat: $(addprefix $(OUT)/,c11b_qwen_chat.o c11b_qwen_ref.o c11_qwen_bpe.o c11b_qwen_ops.o c11b_qwen_z15.o z15_cmdq.o hal_linux_uio.o hal_reference_c6.o)
+$(OUT)/z15_qwen25_chat: $(addprefix $(OUT)/,c11b_qwen_chat.o c11b_qwen_ref.o c11_qwen_bpe.o c11b_qwen_ops.o c11b_qwen_z15.o z15_cmdq.o hal_linux_uio.o z15_dualhp.o hal_reference_c6.o)
 	$(CC) $(LDFLAGS) $^ $(LDLIBS) -o "$@"
 
 .PHONY: c12-check
@@ -140,8 +140,8 @@ $(addprefix $(OUT)/,c11_qwen_ref.o c11b_qwen_ref.o c11_qwen_chat.o c11b_qwen_cha
 c18b-uio-check: $(OUT)/test-c18b-uio
 	"$<"
 
-$(OUT)/test-c18b-uio: tests/c18b_uio.c hal_linux_uio.c ysyx_rt.h z15_regs.h z15_cmdq.h include/valence_cbuf_uapi.h | $(OUT)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) $(LDFLAGS) "$<" $(LDLIBS) -o "$@"
+$(OUT)/test-c18b-uio: tests/c18b_uio.c hal_linux_uio.c ysyx_rt.h z15_regs.h z15_cmdq.h include/valence_cbuf_uapi.h $(OUT)/z15_dualhp.o | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) $(LDFLAGS) "$<" "$(OUT)/z15_dualhp.o" $(LDLIBS) -o "$@"
 
 .PHONY: c18b-kv-check
 c18b-kv-check: $(OUT)/test-c18b-kv
@@ -153,7 +153,7 @@ $(OUT)/test-c18b-kv: tests/c18b_kv_route.c $(OUT)/z15_cmdq.o ysyx_rt.c | $(OUT)
 .PHONY: c18b-uio-bench
 c18b-uio-bench: $(OUT)/z15_uio_read_bench
 
-$(OUT)/z15_uio_read_bench: $(OUT)/z15_uio_read_bench.o $(OUT)/hal_linux_uio.o
+$(OUT)/z15_uio_read_bench: $(OUT)/z15_uio_read_bench.o $(OUT)/hal_linux_uio.o $(OUT)/z15_dualhp.o
 	$(CC) $(LDFLAGS) $^ $(LDLIBS) -o "$@"
 
 .PHONY: c18b-kernel-check
@@ -170,8 +170,8 @@ c18c-check: $(OUT)/test-c18c-cbuf $(OUT)/test-c18c-kv-probe
 	"$(OUT)/test-c18c-cbuf"
 	"$(OUT)/test-c18c-kv-probe" ../deploy/z15_board_kit/cases/60-tinylm-chat/program.yhb
 
-$(OUT)/test-c18c-cbuf: tests/c18c_cbuf.c hal_linux_uio.c include/valence_cbuf_uapi.h | $(OUT)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) $(LDFLAGS) "$<" -Wl,--wrap=open,--wrap=ioctl,--wrap=fopen,--wrap=opendir,--wrap=readdir,--wrap=closedir,--wrap=flock,--wrap=mmap,--wrap=munmap,--wrap=close $(LDLIBS) -o "$@"
+$(OUT)/test-c18c-cbuf: tests/c18c_cbuf.c hal_linux_uio.c include/valence_cbuf_uapi.h $(OUT)/z15_dualhp.o | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) $(LDFLAGS) "$<" "$(OUT)/z15_dualhp.o" -Wl,--wrap=open,--wrap=ioctl,--wrap=fopen,--wrap=opendir,--wrap=readdir,--wrap=closedir,--wrap=flock,--wrap=mmap,--wrap=munmap,--wrap=close $(LDLIBS) -o "$@"
 
 $(OUT)/test-c18c-kv-probe: tests/c18c_kv_probe.c $(OUT)/libysyx_rt.a
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) -I. $(LDFLAGS) $^ $(LDLIBS) -o "$@"
@@ -185,3 +185,21 @@ c18c-math-check: $(OUT)/test-c18c-math
 
 $(OUT)/test-c18c-math: tests/c18c_math.c c11_qwen_ref.c c12_qwen_ref.h c17_simd.h c18c_profile.h | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) $(LDFLAGS) "$<" $(LDLIBS) -o "$@"
+
+$(addprefix $(OUT)/,z15_dualhp.o hal_linux_uio.o): z15_dualhp.h z15_cmdq.h
+
+.PHONY: c19-dualhp-bench
+c19-dualhp-bench: $(OUT)/z15_dualhp_bench
+
+$(OUT)/z15_dualhp_bench: $(addprefix $(OUT)/,z15_dualhp_bench.o z15_dualhp.o hal_linux_uio.o)
+	$(CC) $(LDFLAGS) $^ $(LDLIBS) -o "$@"
+
+$(OUT)/z15_dualhp_bench.o: z15_dualhp.h z15_cmdq.h
+$(addprefix $(OUT)/,c11b_qwen_chat.o c10_service.o c10_benchmark.o ysyx_run.o): z15_dualhp.h
+
+.PHONY: c19-check
+c19-check: $(OUT)/test-c19-dualhp
+	"$<"
+
+$(OUT)/test-c19-dualhp: tests/c19_dualhp.c ysyx_rt.c $(OUT)/z15_dualhp.o $(OUT)/z15_cmdq.o z15_exec_option.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) -I. $(LDFLAGS) $(filter-out %.h ysyx_rt.c,$^) -Wl,--wrap=clock_gettime $(LDLIBS) -o "$@"

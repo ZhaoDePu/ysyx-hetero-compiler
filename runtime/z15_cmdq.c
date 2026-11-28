@@ -66,14 +66,28 @@ static unsigned hardware_capabilities(const ysyx_hal_t *hal)
     return cap;
 }
 
+static unsigned tma_required(const char *mode)
+{
+    if (mode && !strcmp(mode, "p19a"))
+        return Z15_CAP_P19A | Z15_CAP_CMDQ;
+    if (mode && !strcmp(mode, "p20a-tma"))
+        return Z15_CAP_P19A | Z15_CAP_CMDQ | Z15_CAP_DUAL_HP1;
+    return 0;
+}
+
 int z15_cmdq_select(const ysyx_hal_t *hal)
 {
     const char *mode = getenv("YSYX_EXEC_MODE");
     if (mode && !strcmp(mode, "mmio"))
         return 0;
     const unsigned cap = hardware_capabilities(hal);
-    if (mode && !strcmp(mode, "p19a"))
-        return (cap & (Z15_CAP_P19A | Z15_CAP_CMDQ)) == (Z15_CAP_P19A | Z15_CAP_CMDQ) ? 1 : -1;
+    const unsigned required = tma_required(mode);
+    if (required)
+        return (cap & required) == required ? 1 : -1;
+    if (mode && !strcmp(mode, "p20a-coalesced")) {
+        const unsigned dual_cmdq = Z15_CAP_DUAL_HP1 | Z15_CAP_CMDQ;
+        return (cap & dual_cmdq) == dual_cmdq ? 1 : -1;
+    }
     const int forced = mode && (!strcmp(mode, "cmdq") || !strcmp(mode, "p18b"));
     return cap & Z15_CAP_CMDQ ? 1 : forced ? -1 : 0;
 }
@@ -82,9 +96,8 @@ int z15_cmdq_p19(const ysyx_hal_t *hal)
 {
     const char *mode = getenv("YSYX_EXEC_MODE");
     /* TMA is an explicit comparison path until the frozen wall gate passes. */
-    if (!mode || strcmp(mode, "p19a"))
-        return 0;
-    return (hardware_capabilities(hal) & Z15_CAP_P19A) == Z15_CAP_P19A;
+    const unsigned required = tma_required(mode);
+    return required && (hardware_capabilities(hal) & required) == required;
 }
 
 void z15_cmdq_allow_p19(z15_cmdq_plan *plan)

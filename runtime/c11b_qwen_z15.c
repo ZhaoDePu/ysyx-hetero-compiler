@@ -67,7 +67,7 @@ struct c11b_z15 {
     const uint8_t *resident_image;
     size_t resident_bytes;
     valence_submission_stats submissions;
-    int cmdq, p19, c17_head, queue_pending, c18_static, recording, compact_readback;
+    int cmdq, p19, c19_coalesced, c17_head, queue_pending, c18_static, recording, compact_readback;
     uint32_t cache_floor;
     unsigned cache_count, repack_count, repacked[C18_REPACK_SLOTS];
     static_entry plans[C18_CACHE_ENTRIES];
@@ -537,10 +537,74 @@ static int schedule_tma(c11b_z15 *d, unsigned stage, unsigned weights, unsigned 
     return queue_add(d, CMDQ_ZERO, Z15_TMA_STATUS, Z15_TMA_BUSY | Z15_TMA_FAULT) || wr(d, Z15_NPU_BIND, 0);
 }
 
+enum { C19_SLAB_COLUMNS = 8 * PANEL, C19_SLAB_B = 0x2000, C19_SLAB_C = 0x90000 };
+
+typedef struct { unsigned group, col, width, half; } dma_slab;
+
+static dma_slab slab_at(unsigned i, unsigned n, unsigned per_group)
+{
+    const unsigned col = i % per_group * C19_SLAB_COLUMNS;
+    const unsigned left = n - col;
+    return (dma_slab){i / per_group, col, left < C19_SLAB_COLUMNS ? left : C19_SLAB_COLUMNS,
+                      (i & 1u) * Z15_HALF_BYTES};
+}
+
+static int slab_load(c11b_z15 *d, dma_slab slab, unsigned weights, unsigned stride, unsigned row_bytes)
+{
+    return dma(d, weights + (slab.group * stride + slab.col) * row_bytes,
+               slab.half + C19_SLAB_B, slab.width * row_bytes, 0);
+}
+
+static int slab_store(c11b_z15 *d, dma_slab slab, unsigned output, unsigned n)
+{
+    return dma(d, output + (slab.group * n + slab.col) * 4u,
+               slab.half + C19_SLAB_C, slab.width * 4u, 1);
+}
+
+/* Keep the tensor panels and INT32 output layout unchanged. Only combine
+   adjacent transfers from one K group within one scratch ownership half. */
+static int schedule_coalesced(c11b_z15 *d, unsigned stage, unsigned weights, unsigned output,
+                             unsigned n, unsigned k, unsigned group, unsigned packed_w4,
+                             unsigned weight_stride)
+{
+    const unsigned row_bytes = packed_w4 ? group / 2 : group;
+    const unsigned per_group = (n + C19_SLAB_COLUMNS - 1) / C19_SLAB_COLUMNS;
+    const unsigned count = per_group * (k / group);
+    if (NPU_A + k > C19_SLAB_B || C19_SLAB_B + C19_SLAB_COLUMNS * row_bytes > C19_SLAB_C ||
+        C19_SLAB_C + C19_SLAB_COLUMNS * 4u > Z15_HALF_BYTES ||
+        dma(d, stage, NPU_A, k, 0) ||
+        (count > 1 && dma(d, stage, Z15_HALF_BYTES + NPU_A, k, 0)) ||
+        slab_load(d, slab_at(0, n, per_group), weights, weight_stride, row_bytes))
+        return -1;
+    dma_slab prior = {0};
+    for (unsigned i = 0; i < count; ++i) {
+        const dma_slab slab = slab_at(i, n, per_group);
+        for (unsigned part = 0; part < slab.width; part += PANEL) {
+            const unsigned left = slab.width - part;
+            const unsigned width = left < PANEL ? left : PANEL;
+            if (gemm_at(d, slab.half + NPU_A + slab.group * group,
+                        slab.half + C19_SLAB_B + part * row_bytes,
+                        slab.half + C19_SLAB_C + part * 4u, 1, width, group, packed_w4))
+                return -1;
+            if (!part && i && slab_store(d, prior, output, n))
+                return -1;
+            if (left <= PANEL && i + 1 < count &&
+                slab_load(d, slab_at(i + 1, n, per_group), weights, weight_stride, row_bytes))
+                return -1;
+            if (ready(d, Z15_NPU_DONE, Z15_NPU_BUSY))
+                return -1;
+        }
+        prior = slab;
+    }
+    return slab_store(d, prior, output, n);
+}
+
 static int schedule_grouped(c11b_z15 *d, unsigned stage, unsigned base_weight, unsigned base_result,
                             unsigned n, unsigned k, unsigned group, unsigned packed_w4,
                             unsigned weight_stride, unsigned rows, int resident_a)
 {
+    if (d->c19_coalesced && rows == 1 && n > PANEL)
+        return schedule_coalesced(d, stage, base_weight, base_result, n, k, group, packed_w4, weight_stride);
     if (d->p19 && rows == 1 && n > TMA_PANEL)
         return schedule_tma(d, stage, base_weight, base_result, n, k, group, packed_w4, weight_stride);
     const unsigned row_bytes = packed_w4 ? group / 2 : group;
@@ -1552,10 +1616,17 @@ int c12_z15_attach(qwen_reference *m, c11b_z15 *d, uint32_t layers)
         ops.residual = NULL;
     }
     const char *mode = getenv("YSYX_EXEC_MODE");
-    if (mode && !strcmp(mode, "p19a")) {
+    if (mode && !strcmp(mode, "p20a-coalesced")) {
+        if (!d->c18_static || !d->cmdq) {
+            fputs("Coalesced DMA requires the Phase 20A S3-H2 static CMDQ path.\n", stderr);
+            return -1;
+        }
+        d->c19_coalesced = 1;
+    }
+    if (mode && (!strcmp(mode, "p19a") || !strcmp(mode, "p20a-tma"))) {
         uint32_t status = 0;
         if (!d->p19 || rd(d, Z15_TMA_STATUS, &status) || (status & (Z15_TMA_BUSY | Z15_TMA_FAULT))) {
-            fputs("Phase 19A replay requires supported S3-H2, idle TMA and a clean error register.\n", stderr);
+            fputs("TMA replay requires supported S3-H2, idle TMA and a clean error register.\n", stderr);
             return -1;
         }
     }

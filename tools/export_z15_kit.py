@@ -13,7 +13,7 @@ from hetero_compiler.yhb import inspect_yhb
 
 FORMATS = {"int8": "b", "uint8": "B", "int16": "h", "uint16": "H", "int32": "i", "int64": "q"}
 SOURCES = ("hal_linux_uio.c", "ysyx_rt.c", "ysyx_rt.h", "ysyx_run.c", "z15_regs.h",
-           "c10_session_core.h", "z15_cmdq.c", "z15_cmdq.h", "z15_exec_option.h")
+           "c10_session_core.h", "z15_cmdq.c", "z15_cmdq.h", "z15_exec_option.h", "z15_dualhp.c", "z15_dualhp.h")
 
 
 def export(kit, specs):
@@ -21,6 +21,9 @@ def export(kit, specs):
     (kit / "source").mkdir(exist_ok=True)
     for name in SOURCES:
         shutil.copyfile(source / name, kit / "source" / name)
+    uapi = kit / "source" / "include"
+    uapi.mkdir(exist_ok=True)
+    shutil.copyfile(source / "include" / "valence_cbuf_uapi.h", uapi / "valence_cbuf_uapi.h")
     (kit / "cases").mkdir(exist_ok=True)
     for record in specs:
         case, bundle, trial, samples = record
