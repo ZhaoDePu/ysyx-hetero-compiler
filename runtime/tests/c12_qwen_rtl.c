@@ -49,6 +49,7 @@ static int replay_step(qwen_reference *gold, qwen_reference *sim, c11b_z15 *dev,
     printf("C12_STEP layer=%u pos=%u token=%u next=%u phase=%s hidden=%zu cache=%zu "
            "logits=%zu head_npu=%d wall=%" PRIu64 " npu=%" PRIu64 " gpu=%" PRIu64
            " dma=%" PRIu64 " npu_gpu_overlap=%" PRIu64 " compute_dma_overlap=%" PRIu64
+           " npu_dma_overlap=%" PRIu64
            " dma_bytes=%" PRIu64 " ddr_high=%" PRIu64 " error=%" PRIu32
            " slverr=0 invalid_dma=%" PRIu32 " vpu=%" PRIu64 " dma_descriptors=%" PRIu32
            " mmio_writes=%" PRIu64 " doorbells=%" PRIu64 " host_reads=%" PRIu64
@@ -60,6 +61,7 @@ static int replay_step(qwen_reference *gold, qwen_reference *sim, c11b_z15 *dev,
            after.gpu_ticks - before.gpu_ticks, after.observed.dma_busy_ticks - before.observed.dma_busy_ticks,
            after.npu_gpu_overlap_ticks - before.npu_gpu_overlap_ticks,
            after.observed.dma_compute_overlap_ticks - before.observed.dma_compute_overlap_ticks,
+           after.observed.dma_tensor_overlap_ticks - before.observed.dma_tensor_overlap_ticks,
            after.dma_bytes - before.dma_bytes, c11b_z15_peak_bytes(dev),
            after.abi_error, after.invalid_dma_descriptors,
            c11b_z15_vpu_ticks(dev) - before_vpu, after.dma_operations - before.dma_operations,
