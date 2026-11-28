@@ -595,17 +595,22 @@ static unsigned pack_span(const packed_readback *p, unsigned pos)
 
 static int pack_schedule(c11b_z15 *d, const packed_readback *p)
 {
-    for (unsigned pos = 0; p->bytes - pos >= PACK_GRANULARITY;) {
-        const unsigned at = p->input + pos, bytes = pack_span(p, pos);
-        if (dma(d, at, 0, bytes, 0) ||
+    unsigned pos = 0;
+    for (; p->bytes - pos >= PACK_GRANULARITY;) {
+        const unsigned bytes = pack_span(p, pos);
+        /* The compact prefix ends before the next unread source block,
+           even when both regions share the same allocation. */
+        if (dma(d, p->input + pos, 0, bytes, 0) ||
             dma(d, p->meta + (bytes == PACK_BYTES ? 0 : 32), PACK_META, 32, 0) ||
             launch_resident_gpu(d, PACK_PC, c18b_pack21_pc, 0) ||
             ready(d, Z15_GPU_DONE, Z15_GPU_BUSY) ||
-            dma(d, at, PACK_LOCAL, bytes / 3 * 2, 1))
+            dma(d, p->input + pos / 3 * 2, PACK_LOCAL, bytes / 3 * 2, 1))
             return -1;
         pos += bytes;
     }
-    return 0;
+    const unsigned tail = p->bytes - pos;
+    return tail && (dma(d, p->input + pos, 0, tail, 0) ||
+                    dma(d, p->input + pos / 3 * 2, 0, tail, 1)) ? -1 : 0;
 }
 
 static int32_t signed21(uint32_t word)
@@ -616,22 +621,19 @@ static int32_t signed21(uint32_t word)
 static int packed_projection_read(c11b_z15 *d, const packed_readback *p,
                                   int32_t *output, enum valence_read_kind kind)
 {
-    unsigned pos = 0;
-    for (; p->bytes - pos >= PACK_GRANULARITY;) {
-        const unsigned bytes = pack_span(p, pos);
-        int32_t *dst = output + pos / 4;
-        if (host_read_as(d, p->input + pos, dst, bytes / 3 * 2, kind))
-            return -1;
-        for (unsigned i = bytes / 12; i-- > 0;) {
-            const uint32_t lo = (uint32_t)dst[i * 2], hi = (uint32_t)dst[i * 2 + 1];
-            dst[i * 3] = signed21(lo);
-            dst[i * 3 + 1] = signed21(lo >> 21 | hi << 11);
-            dst[i * 3 + 2] = signed21(hi >> 10);
-        }
-        pos += bytes;
+    const unsigned raw = p->bytes / PACK_GRANULARITY * PACK_GRANULARITY;
+    const unsigned packed = raw / 3 * 2, tail = p->bytes - raw;
+    if (host_read_as(d, p->input, output, packed + tail, kind))
+        return -1;
+    if (tail)
+        memmove((uint8_t *)output + raw, (const uint8_t *)output + packed, tail);
+    for (unsigned i = raw / 12; i-- > 0;) {
+        const uint32_t lo = (uint32_t)output[i * 2], hi = (uint32_t)output[i * 2 + 1];
+        output[i * 3] = signed21(lo);
+        output[i * 3 + 1] = signed21(lo >> 21 | hi << 11);
+        output[i * 3 + 2] = signed21(hi >> 10);
     }
-    return pos == p->bytes ? 0 :
-           host_read_as(d, p->input + pos, output + pos / 4, p->bytes - pos, kind);
+    return 0;
 }
 
 static int pack_supported(const c11b_z15 *d, unsigned k, unsigned group, const int8_t *a8)
