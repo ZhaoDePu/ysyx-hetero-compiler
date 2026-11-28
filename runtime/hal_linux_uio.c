@@ -22,7 +22,7 @@ typedef struct {
     int control_fd, dma_fd;
     void *control, *ddr;
     size_t page;
-    int noncached_ddr;
+    int noncached_ddr, scalar_ddr;
     int ext_probed;
     uint32_t ext_version, cap_flags;
 } linux_hal_t;
@@ -128,6 +128,31 @@ static int allowed_ddr(uint32_t offset, size_t length)
     return offset <= Z15_POOL_SIZE && length <= Z15_POOL_SIZE - offset;
 }
 
+/* The UIO mapping is page-aligned. Every access to Device memory is
+   volatile with a matching natural alignment. Byte copies only touch the
+   ordinary user buffer. Eight independent 64-bit accesses fill one 64B block. */
+typedef uint64_t ddr_word64 __attribute__((may_alias));
+typedef uint32_t ddr_word32 __attribute__((may_alias));
+
+static int ddr_scalar_requested(void)
+{
+    const char *mode = getenv("YSYX_UIO_SCALAR_IO");
+    return mode && !strcmp(mode, "1");
+}
+
+static inline void ddr_load64(uint8_t *out, volatile const uint8_t *ddr)
+{
+    const uint64_t word = *(volatile const ddr_word64 *)ddr;
+    memcpy(out, &word, sizeof(word));
+}
+
+static inline void ddr_store64(volatile uint8_t *ddr, const uint8_t *in)
+{
+    uint64_t word;
+    memcpy(&word, in, sizeof(word));
+    *(volatile ddr_word64 *)ddr = word;
+}
+
 static int ddr_write(void *ctx, uint32_t offset, const void *input, size_t length)
 {
     linux_hal_t *hal = ctx;
@@ -140,12 +165,36 @@ static int ddr_write(void *ctx, uint32_t offset, const void *input, size_t lengt
         ddr[offset + i] = data[i];
         ++i;
     }
-    /* Device mappings require aligned accesses. Keep the volatile writes
-       scalar and use memcpy only on the ordinary process buffer. */
+    if (!hal->scalar_ddr) {
+        if (((offset + i) & 7u) && length - i >= 4) {
+            uint32_t word;
+            memcpy(&word, data + i, sizeof(word));
+            *(volatile ddr_word32 *)(ddr + offset + i) = word;
+            i += 4;
+        }
+        if (!((offset + i) & 7u)) {
+            if (((offset + i) & 15u) && length - i >= 8) {
+                ddr_store64(ddr + offset + i, data + i);
+                i += 8;
+            }
+            for (; length - i >= 64; i += 64) {
+                ddr_store64(ddr + offset + i, data + i);
+                ddr_store64(ddr + offset + i + 8, data + i + 8);
+                ddr_store64(ddr + offset + i + 16, data + i + 16);
+                ddr_store64(ddr + offset + i + 24, data + i + 24);
+                ddr_store64(ddr + offset + i + 32, data + i + 32);
+                ddr_store64(ddr + offset + i + 40, data + i + 40);
+                ddr_store64(ddr + offset + i + 48, data + i + 48);
+                ddr_store64(ddr + offset + i + 56, data + i + 56);
+            }
+            for (; length - i >= 8; i += 8)
+                ddr_store64(ddr + offset + i, data + i);
+        }
+    }
     while (length - i >= sizeof(uint32_t)) {
         uint32_t word;
         memcpy(&word, data + i, sizeof(word));
-        *(volatile uint32_t *)(ddr + offset + i) = word;
+        *(volatile ddr_word32 *)(ddr + offset + i) = word;
         i += sizeof(word);
     }
     for (; i < length; ++i)
@@ -167,8 +216,33 @@ static int ddr_read(void *ctx, uint32_t offset, void *output, size_t length)
         data[i] = ddr[offset + i];
         ++i;
     }
+    if (!hal->scalar_ddr) {
+        if (((offset + i) & 7u) && length - i >= 4) {
+            const uint32_t word = *(volatile const ddr_word32 *)(ddr + offset + i);
+            memcpy(data + i, &word, sizeof(word));
+            i += 4;
+        }
+        if (!((offset + i) & 7u)) {
+            if (((offset + i) & 15u) && length - i >= 8) {
+                ddr_load64(data + i, ddr + offset + i);
+                i += 8;
+            }
+            for (; length - i >= 64; i += 64) {
+                ddr_load64(data + i, ddr + offset + i);
+                ddr_load64(data + i + 8, ddr + offset + i + 8);
+                ddr_load64(data + i + 16, ddr + offset + i + 16);
+                ddr_load64(data + i + 24, ddr + offset + i + 24);
+                ddr_load64(data + i + 32, ddr + offset + i + 32);
+                ddr_load64(data + i + 40, ddr + offset + i + 40);
+                ddr_load64(data + i + 48, ddr + offset + i + 48);
+                ddr_load64(data + i + 56, ddr + offset + i + 56);
+            }
+            for (; length - i >= 8; i += 8)
+                ddr_load64(data + i, ddr + offset + i);
+        }
+    }
     while (length - i >= sizeof(uint32_t)) {
-        const uint32_t word = *(volatile const uint32_t *)(ddr + offset + i);
+        const uint32_t word = *(volatile const ddr_word32 *)(ddr + offset + i);
         memcpy(data + i, &word, sizeof(word));
         i += sizeof(word);
     }
@@ -342,7 +416,8 @@ int ysyx_hal_linux_open(ysyx_hal_t *out, const char *control_uio, const char *dm
         goto failed;
     }
     *hal = (linux_hal_t){.control_fd = -1, .dma_fd = -1, .control = MAP_FAILED,
-                       .ddr = MAP_FAILED, .page = (size_t)page, .noncached_ddr = physical_generic_uio(dma)};
+                       .ddr = MAP_FAILED, .page = (size_t)page, .noncached_ddr = physical_generic_uio(dma),
+                       .scalar_ddr = ddr_scalar_requested()};
     hal->control_fd = open(control, O_RDWR | O_SYNC | O_CLOEXEC);
     if (hal->control_fd < 0 || flock(hal->control_fd, LOCK_EX | LOCK_NB)) {
         reason = "cannot open or exclusively lock Z15 control UIO";

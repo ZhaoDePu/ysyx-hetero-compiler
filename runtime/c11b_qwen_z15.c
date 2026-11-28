@@ -59,13 +59,13 @@ struct c11b_z15 {
     uint32_t ring;
     uint64_t vpu_ticks, dma_bytes, expanded_bytes, ddr_peak;
     uint32_t dma_moves;
-    int failed, rope_resident, residual_resident, pipeline, turbo;
+    int failed, rope_resident, residual_resident, reduce_resident, pipeline, turbo;
     int8_t *expanded;
     valence_target target;
     const uint8_t *resident_image;
     size_t resident_bytes;
     valence_submission_stats submissions;
-    int cmdq, p19, c17_head, queue_pending, c18_static, recording;
+    int cmdq, p19, c17_head, queue_pending, c18_static, recording, compact_readback;
     uint32_t cache_floor;
     unsigned cache_count, repack_count, repacked[C18_REPACK_SLOTS];
     static_entry plans[C18_CACHE_ENTRIES];
@@ -277,7 +277,8 @@ static int host_write(c11b_z15 *d, unsigned where, const void *data, size_t byte
     return 0;
 }
 
-static int host_read(c11b_z15 *d, unsigned where, void *data, size_t bytes)
+static int host_read_as(c11b_z15 *d, unsigned where, void *data, size_t bytes,
+                        enum valence_read_kind kind)
 {
     if (queue_flush(d) || where > Z15_POOL_SIZE || bytes > Z15_POOL_SIZE - where ||
         d->hal->cache_sync(d->hal->ctx, where, bytes, YSYX_SYNC_FOR_HOST) ||
@@ -286,7 +287,14 @@ static int host_read(c11b_z15 *d, unsigned where, void *data, size_t bytes)
         return -1;
     }
     ++d->submissions.host_reads;
+    ++d->submissions.read_calls[kind];
+    d->submissions.read_bytes[kind] += bytes;
     return 0;
+}
+
+static int host_read(c11b_z15 *d, unsigned where, void *data, size_t bytes)
+{
+    return host_read_as(d, where, data, bytes, VALENCE_READ_OTHER);
 }
 
 static int submit_batch(c11b_z15 *d, const valence_cmd_batch_t *batch)
@@ -542,6 +550,102 @@ static int schedule_grouped(c11b_z15 *d, unsigned stage, unsigned base_weight, u
     return 0;
 }
 
+enum {
+    REDUCE_PC = 0x2000, PACK_PC = 0x2400, PACK_BYTES = 65280,
+    PACK_GRANULARITY = 96, PACK_LOCAL = 0x10000, PACK_META = 0x20000,
+    PACK_META_RESERVE = 64
+};
+
+typedef struct {
+    unsigned input, bytes, meta;
+} packed_readback;
+
+static int reduce_image(c11b_z15 *d);
+
+static int launch_resident_gpu(c11b_z15 *d, unsigned pc, const uint32_t entries[4], unsigned local)
+{
+    if (ready(d, 0, Z15_GPU_BUSY))
+        return -1;
+    for (unsigned warp = 0; warp < 4; ++warp)
+        if (queue_add(d, CMDQ_ZERO, Z15_GPU_SLOTS, Z15_GPU_PENDING | (1u << warp)) ||
+            wr(d, Z15_GPU_PC, pc + entries[warp]) ||
+            wr(d, Z15_GPU_JOB, (local >> 12) | warp << 24 | 16u << 16) ||
+            action(d, Z15_START_GPU))
+            return -1;
+    return 0;
+}
+
+static int pack_prepare(c11b_z15 *d, unsigned input, unsigned bytes, packed_readback *out)
+{
+    const unsigned meta = d->queue_base - PACK_META_RESERVE;
+    const unsigned remainder = bytes % PACK_BYTES / PACK_GRANULARITY * PACK_GRANULARITY;
+    const uint32_t counts[16] = {PACK_BYTES / 12, [8] = remainder / 12};
+    if (!bytes || ((input | bytes) & 31u) || input > meta || bytes > meta - input ||
+        reduce_image(d) || host_write(d, meta, counts, sizeof(counts)))
+        return -1;
+    *out = (packed_readback){input, bytes, meta};
+    return 0;
+}
+
+static unsigned pack_span(const packed_readback *p, unsigned pos)
+{
+    const unsigned available = p->bytes - pos;
+    return available >= PACK_BYTES ? PACK_BYTES : available / PACK_GRANULARITY * PACK_GRANULARITY;
+}
+
+static int pack_schedule(c11b_z15 *d, const packed_readback *p)
+{
+    for (unsigned pos = 0; p->bytes - pos >= PACK_GRANULARITY;) {
+        const unsigned at = p->input + pos, bytes = pack_span(p, pos);
+        if (dma(d, at, 0, bytes, 0) ||
+            dma(d, p->meta + (bytes == PACK_BYTES ? 0 : 32), PACK_META, 32, 0) ||
+            launch_resident_gpu(d, PACK_PC, c18b_pack21_pc, 0) ||
+            ready(d, Z15_GPU_DONE, Z15_GPU_BUSY) ||
+            dma(d, at, PACK_LOCAL, bytes / 3 * 2, 1))
+            return -1;
+        pos += bytes;
+    }
+    return 0;
+}
+
+static int32_t signed21(uint32_t word)
+{
+    return (int32_t)((word & 0x1fffffu) ^ 0x100000u) - 0x100000;
+}
+
+static int packed_projection_read(c11b_z15 *d, const packed_readback *p,
+                                  int32_t *output, enum valence_read_kind kind)
+{
+    unsigned pos = 0;
+    for (; p->bytes - pos >= PACK_GRANULARITY;) {
+        const unsigned bytes = pack_span(p, pos);
+        int32_t *dst = output + pos / 4;
+        if (host_read_as(d, p->input + pos, dst, bytes / 3 * 2, kind))
+            return -1;
+        for (unsigned i = bytes / 12; i-- > 0;) {
+            const uint32_t lo = (uint32_t)dst[i * 2], hi = (uint32_t)dst[i * 2 + 1];
+            dst[i * 3] = signed21(lo);
+            dst[i * 3 + 1] = signed21(lo >> 21 | hi << 11);
+            dst[i * 3 + 2] = signed21(hi >> 10);
+        }
+        pos += bytes;
+    }
+    return pos == p->bytes ? 0 :
+           host_read_as(d, p->input + pos, output + pos / 4, p->bytes - pos, kind);
+}
+
+static int pack_supported(const c11b_z15 *d, unsigned k, unsigned group, const int8_t *a8)
+{
+    if (!d->compact_readback || group != 64)
+        return 0;
+    /* Even a full signed INT8 weight lane keeps a G64 raw dot inside
+       signed INT21 when activations never use -128. */
+    for (unsigned i = 0; i < k; ++i)
+        if (a8[i] == INT8_MIN)
+            return 0;
+    return 1;
+}
+
 int c11b_z15_project_grouped(void *ctx, const uint8_t *packed, unsigned n, unsigned k,
                            unsigned group, unsigned bits, const int8_t *a8, int32_t *result)
 {
@@ -572,12 +676,21 @@ int c11b_z15_project_grouped(void *ctx, const uint8_t *packed, unsigned n, unsig
         return -1;
     if (host_write(d, stage, a8, k))
         return -1;
+    const int compact = k == QWEN_INTER && pack_supported(d, k, group, a8);
     const static_key key = {.kind = 1, .k = k, .group = group, .n = n,
-                            .weights = {base_weight}, .shape = {bits}};
-    const int hit = cached_start(d, &key);
-    if (hit < 0 || (!hit && schedule_grouped(d, stage, base_weight, base_result, n, k, group, packed_w4, n, 1, 0)))
+                            .weights = {base_weight}, .shape = {bits, (unsigned)compact}};
+    const unsigned bytes = (k / group) * n * sizeof(*result);
+    packed_readback packed_result;
+    if (compact && pack_prepare(d, base_result, bytes, &packed_result))
         return -1;
-    return host_read(d, base_result, result, (size_t)(k / group) * n * sizeof(*result));
+    const int hit = cached_start(d, &key);
+    if (hit < 0 || (!hit && (schedule_grouped(d, stage, base_weight, base_result, n, k, group, packed_w4, n, 1, 0) ||
+                            (compact && pack_schedule(d, &packed_result)))))
+        return -1;
+    if (compact)
+        return packed_projection_read(d, &packed_result, result, VALENCE_READ_DOWN);
+    return host_read_as(d, base_result, result, bytes,
+                        k == QWEN_INTER ? VALENCE_READ_DOWN : VALENCE_READ_O);
 }
 
 static int resident_offset(const c11b_z15 *d, const uint8_t *weights, size_t bytes, unsigned *offset)
@@ -623,7 +736,8 @@ static int project_parallel(void *ctx, const valence_raw_projection *jobs, unsig
                              QWEN_HIDDEN, group, jobs[i].bits == 4, jobs[i].rows, 1, 0))
             return -1;
     for (unsigned i = 0; i < count; ++i)
-        if (host_read(d, offsets[i], jobs[i].partials, jobs[i].rows * (QWEN_HIDDEN / group) * 4u))
+        if (host_read_as(d, offsets[i], jobs[i].partials, jobs[i].rows * (QWEN_HIDDEN / group) * 4u,
+                         count == 3 ? VALENCE_READ_QKV : VALENCE_READ_GATE_UP))
             return -1;
     return 0;
 }
@@ -650,13 +764,19 @@ static int project_head(void *ctx, const uint8_t *weights, unsigned first, unsig
     offset += first * (group * bits / 8);
     if (host_write(d, stage, input, QWEN_HIDDEN))
         return -1;
+    const int compact = pack_supported(d, QWEN_HIDDEN, group, input);
     const static_key key = {.kind = 3, .k = vocab, .group = group, .n = rows,
-                            .weights = {offset}, .shape = {bits, first}};
-    const int hit = cached_start(d, &key);
-    if (hit < 0 || (!hit && schedule_grouped(d, stage, offset, output, rows, QWEN_HIDDEN,
-                                             group, bits == 4, vocab, 1, d->c17_head)))
+                            .weights = {offset}, .shape = {bits, first, (unsigned)compact}};
+    packed_readback packed_result;
+    if (compact && pack_prepare(d, output, bytes, &packed_result))
         return -1;
-    return host_read(d, output, partials, bytes);
+    const int hit = cached_start(d, &key);
+    if (hit < 0 || (!hit && (schedule_grouped(d, stage, offset, output, rows, QWEN_HIDDEN,
+                                             group, bits == 4, vocab, 1, d->c17_head) ||
+                            (compact && pack_schedule(d, &packed_result)))))
+        return -1;
+    return compact ? packed_projection_read(d, &packed_result, partials, VALENCE_READ_HEAD) :
+                     host_read_as(d, output, partials, bytes, VALENCE_READ_HEAD);
 }
 
 static int project_rows(void *ctx, const uint8_t *weights, unsigned n, unsigned k,
@@ -748,7 +868,143 @@ static int project_block16_wide(void *ctx, const valence_block16_projection *job
                                  rows == 1))
                 return -1;
     for (unsigned i = 0; i < count; ++i)
-        if (host_read(d, offsets[i], jobs[i].partials, lengths[i] * (jobs[i].fine ? 2u : 1u)))
+        if (host_read_as(d, offsets[i], jobs[i].partials, lengths[i] * (jobs[i].fine ? 2u : 1u),
+                         jobs[i].channels == QWEN_HIDDEN ? VALENCE_READ_O : VALENCE_READ_GATE_UP))
+            return -1;
+    return 0;
+}
+
+enum {
+    REDUCE_RAW = 0x80000, REDUCE_COEFF = REDUCE_RAW + 0x10000,
+    REDUCE_DDR_META = 32 * 1024, REDUCE_DDR_OUT = 128 * 1024,
+    REDUCE_MAX_TILES = 2 * ((MAX_OUTPUT + PANEL - 1) / PANEL)
+};
+
+typedef struct {
+    unsigned width, stride, col, half, chunks, meta, meta_bytes, output, weights[2];
+} reduce_tile;
+
+static int reduce_image(c11b_z15 *d)
+{
+    if (d->reduce_resident)
+        return 0;
+    if (ready(d, 0, Z15_GPU_BUSY) || queue_flush(d))
+        return -1;
+    for (unsigned i = 0; i < sizeof(c18b_reduce_words) / sizeof(*c18b_reduce_words); ++i)
+        if (wr(d, Z15_PROGRAM + REDUCE_PC + i * 4u, c18b_reduce_words[i]))
+            return -1;
+    if (d->compact_readback)
+        for (unsigned i = 0; i < sizeof(c18b_pack21_words) / sizeof(*c18b_pack21_words); ++i)
+            if (wr(d, Z15_PROGRAM + PACK_PC + i * 4u, c18b_pack21_words[i]))
+                return -1;
+    d->reduce_resident = 1;
+    return 0;
+}
+
+static int reduce_load(c11b_z15 *d, const reduce_tile *t, unsigned group, unsigned chunk)
+{
+    const unsigned groups = QWEN_HIDDEN / group, pass = chunk / groups;
+    const unsigned span = t->width * group / 2;
+    const unsigned offset = (chunk % groups * t->stride + t->col) * group / 2;
+    return dma(d, t->weights[pass] + offset, t->half + NPU_B + chunk * span, span, 0);
+}
+
+static int reduce_gemm(c11b_z15 *d, const reduce_tile *t, unsigned group, unsigned chunk)
+{
+    const unsigned g = chunk % (QWEN_HIDDEN / group);
+    return gemm_at(d, t->half + NPU_A + g * group,
+                   t->half + NPU_B + chunk * t->width * group / 2,
+                   t->half + REDUCE_RAW + chunk * t->width * 4,
+                   1, t->width, group, P17_SIGNED_W4);
+}
+
+static int reduce_store(c11b_z15 *d, const reduce_tile *t)
+{
+    return ready(d, Z15_GPU_DONE, Z15_GPU_BUSY) ||
+           dma(d, t->output, t->half + REDUCE_RAW, t->width * 4, 1);
+}
+
+static int schedule_reduce(c11b_z15 *d, const reduce_tile *tiles, unsigned count, unsigned group)
+{
+    const reduce_tile *prior = NULL;
+    for (unsigned i = 0; i < count; ++i) {
+        const reduce_tile *t = tiles + i;
+        if ((!i || i == 1) && dma(d, d->ring, t->half + NPU_A, QWEN_HIDDEN, 0))
+            return -1;
+        for (unsigned j = 0; j < t->chunks; ++j)
+            if (reduce_load(d, t, group, j))
+                return -1;
+        if (dma(d, t->meta, t->half + REDUCE_COEFF, t->meta_bytes, 0))
+            return -1;
+        for (unsigned j = 0; j < t->chunks; ++j)
+            if (reduce_gemm(d, t, group, j) ||
+                (!j && prior && reduce_store(d, prior)) ||
+                ready(d, Z15_NPU_DONE, Z15_NPU_BUSY))
+                return -1;
+        if (launch_resident_gpu(d, REDUCE_PC, c18b_reduce_pc, t->half + REDUCE_RAW))
+            return -1;
+        prior = t;
+    }
+    return reduce_store(d, prior);
+}
+
+static int project_block16_reduce(void *ctx, const valence_block16_projection *jobs, unsigned count,
+                                  unsigned group, const int8_t *a8)
+{
+    c11b_z15 *d = ctx;
+    if (!count || count > 2 || (group != 64 && group != 128))
+        return -1;
+    const unsigned groups = QWEN_HIDDEN / group;
+    uint32_t meta[(REDUCE_DDR_OUT - REDUCE_DDR_META) / sizeof(uint32_t)];
+    reduce_tile tiles[REDUCE_MAX_TILES];
+    unsigned used = 0, count_tiles = 0, offset[2];
+    unsigned output = d->ring + REDUCE_DDR_OUT;
+    static_key key = {.kind = 5, .group = group, .n = count};
+    for (unsigned i = 0; i < count; ++i) {
+        const unsigned n = jobs[i].channels, passes = jobs[i].fine ? 2 : 1;
+        if (!n || n > MAX_OUTPUT || n % 16 || !jobs[i].coefficients ||
+            repack_w4(d, jobs[i].packed, n, group, key.weights + 2 * i) ||
+            (jobs[i].fine && repack_w4(d, jobs[i].fine, n, group, key.weights + 2 * i + 1)))
+            return -1;
+        key.shape[i] = n;
+        offset[i] = output;
+        for (unsigned first = 0; first < n; first += PANEL) {
+            const unsigned width = n - first < PANEL ? n - first : PANEL;
+            const unsigned columns = width / 16, chunks = groups * passes;
+            const unsigned words = (8u + columns * chunks + 7u) & ~7u;
+            if (words > sizeof(meta) / sizeof(*meta) - used || count_tiles == REDUCE_MAX_TILES ||
+                NPU_B + width * chunks * group / 2 > REDUCE_RAW || width * chunks * 4 > 0x10000)
+                return -1;
+            tiles[count_tiles] = (reduce_tile){
+                .width = width, .stride = n, .col = first, .half = count_tiles % 2 * Z15_HALF_BYTES,
+                .chunks = chunks, .meta = d->ring + REDUCE_DDR_META + used * 4,
+                .meta_bytes = words * 4, .output = output + first * 4,
+                .weights = {key.weights[2 * i], key.weights[2 * i + 1]}
+            };
+            ++count_tiles;
+            uint32_t *data = meta + used;
+            memset(data, 0, words * sizeof(*data));
+            data[0] = width;
+            data[1] = chunks;
+            for (unsigned g = 0; g < groups; ++g)
+                for (unsigned pass = 0; pass < passes; ++pass)
+                    for (unsigned p = 0; p < columns; ++p)
+                        data[8 + (pass * groups + g) * columns + p] =
+                            jobs[i].coefficients[((first / 16 + p) * groups + g) * passes + pass];
+            used += words;
+        }
+        output += n * 4;
+    }
+    if (output > d->queue_base || reduce_image(d) ||
+        host_write(d, d->ring, a8, QWEN_HIDDEN) ||
+        host_write(d, d->ring + REDUCE_DDR_META, meta, used * sizeof(*meta)))
+        return -1;
+    const int hit = cached_start(d, &key);
+    if (hit < 0 || (!hit && schedule_reduce(d, tiles, count_tiles, group)))
+        return -1;
+    for (unsigned i = 0; i < count; ++i)
+        if (host_read_as(d, offset[i], jobs[i].partials, jobs[i].channels * 4u,
+                         jobs[i].channels == QWEN_HIDDEN ? VALENCE_READ_O : VALENCE_READ_GATE_UP))
             return -1;
     return 0;
 }
@@ -877,7 +1133,8 @@ int c11b_z15_project_block16(void *ctx, const uint8_t *packed, const uint8_t *fi
     const unsigned output = d->ring + GEMM_OUTPUT;
     return host_write(d, d->ring, a8, k) ||
            schedule_block16(d, packed, fine, n, k, group, coeff, output, 0) ||
-           host_read(d, output, out, n * sizeof(*out)) ? -1 : 0;
+           host_read_as(d, output, out, n * sizeof(*out),
+                        n == QWEN_HIDDEN ? VALENCE_READ_O : VALENCE_READ_GATE_UP) ? -1 : 0;
 }
 
 static int project_block16_pair(void *ctx, const valence_block16_projection *jobs,
@@ -898,7 +1155,7 @@ static int project_block16_pair(void *ctx, const valence_block16_projection *job
     output = base;
     for (unsigned i = 0; i < 2; ++i) {
         const unsigned bytes = jobs[i].channels * 4u;
-        if (host_read(d, output, jobs[i].partials, bytes))
+        if (host_read_as(d, output, jobs[i].partials, bytes, VALENCE_READ_GATE_UP))
             return -1;
         output += bytes;
     }
@@ -1254,6 +1511,11 @@ int c12_z15_attach(qwen_reference *m, c11b_z15 *d, uint32_t layers)
             d->cache_floor = Z15_POOL_SIZE - C18_QUEUE_GUARD;
             ops.project_block16_wide = project_block16_wide;
             d->p19 = z15_cmdq_p19(d->hal);
+            const char *reduce = getenv("YSYX_QWEN_C18B_REDUCE");
+            if (reduce && (!strcmp(reduce, "1") || !strcmp(reduce, "2")) && !d->p19) {
+                ops.project_block16_reduce = project_block16_reduce;
+                d->compact_readback = !strcmp(reduce, "2");
+            }
         }
         ops.project_head = project_head;
         ops.head_panel = d->c17_head ? QWEN_VOCAB : C16_HEAD_PANEL;

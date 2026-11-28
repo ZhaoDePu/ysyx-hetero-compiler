@@ -135,3 +135,30 @@ $(OUT)/test-c15-wait: tests/c15_wait.c $(OUT)/z15_cmdq.o
 	      -Wl,--wrap=nanosleep -Wl,--wrap=clock_gettime $(LDLIBS) -o "$@"
 
 $(addprefix $(OUT)/,c11_qwen_ref.o c11b_qwen_ref.o c11_qwen_chat.o c11b_qwen_chat.o c10_pixels.o ysyx_yolo26n_api.o test-c12-cache): c17_simd.h
+
+.PHONY: c18b-uio-check
+c18b-uio-check: $(OUT)/test-c18b-uio
+	"$<"
+
+$(OUT)/test-c18b-uio: tests/c18b_uio.c hal_linux_uio.c ysyx_rt.h z15_regs.h z15_cmdq.h | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) $(LDFLAGS) "$<" $(LDLIBS) -o "$@"
+
+.PHONY: c18b-kv-check
+c18b-kv-check: $(OUT)/test-c18b-kv
+	"$<" ../deploy/z15_board_kit/cases/60-tinylm-chat/program.yhb
+
+$(OUT)/test-c18b-kv: tests/c18b_kv_route.c $(OUT)/z15_cmdq.o ysyx_rt.c | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) -I. $(LDFLAGS) $(filter-out ysyx_rt.c,$^) $(LDLIBS) -o "$@"
+
+.PHONY: c18b-uio-bench
+c18b-uio-bench: $(OUT)/z15_uio_read_bench
+
+$(OUT)/z15_uio_read_bench: $(OUT)/z15_uio_read_bench.o $(OUT)/hal_linux_uio.o
+	$(CC) $(LDFLAGS) $^ $(LDLIBS) -o "$@"
+
+.PHONY: c18b-kernel-check
+c18b-kernel-check: $(OUT)/test-c18b-kernels
+	"$<"
+
+$(OUT)/test-c18b-kernels: tests/c18b_kernels.c hal_reference_c6.c $(OUT)/c11b_rope_words.h $(OUT)/z15_cmdq.o
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) -I"$(OUT)" $(LDFLAGS) "$<" "$(OUT)/z15_cmdq.o" $(LDLIBS) -o "$@"

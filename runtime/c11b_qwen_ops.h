@@ -22,8 +22,14 @@ c11b_z15 *c11b_z15_open(const ysyx_hal_t *, const uint8_t *image, size_t,
                        const char **error);
 typedef enum { VALENCE_STEP2, VALENCE_P17 } valence_target;
 
+enum valence_read_kind {
+    VALENCE_READ_QKV, VALENCE_READ_O, VALENCE_READ_GATE_UP, VALENCE_READ_DOWN,
+    VALENCE_READ_HEAD, VALENCE_READ_OTHER, VALENCE_READ_KINDS
+};
+
 typedef struct {
     uint64_t batches, descriptor_words, mmio_writes, doorbells, host_reads, host_writes;
+    uint64_t read_bytes[VALENCE_READ_KINDS], read_calls[VALENCE_READ_KINDS];
 } valence_submission_stats;
 
 c11b_z15 *c11b_z15_open_target(const ysyx_hal_t *, const uint8_t *, size_t,

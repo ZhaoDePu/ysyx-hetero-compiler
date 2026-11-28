@@ -1130,6 +1130,42 @@ static int execute_range(const ysyx_program_t *p, const ysyx_hal_t *hal, uint32_
     return 0;
 }
 
+enum { KV_CMDQ_MIN_WORDS_PER_START = 128 };
+
+static int kv_segment_sparse(const ysyx_program_t *p, uint32_t first, uint32_t end)
+{
+    const uint8_t *image = NULL;
+    size_t bytes = 0;
+    uint64_t words = 0, batches = 0;
+    for (uint32_t i = first; i < end; ++i) {
+        const uint8_t *command = record(p, COMMANDS, i);
+        if (get(command, 0) == DMA) {
+            words += 9; /* Six writes, idle poll and the final two fence polls. */
+        } else if (get(command, 0) == LAUNCH) {
+            const uint8_t *stage = record(p, STAGES, get(command, 1));
+            const uint32_t count = get(stage, 4);
+            if (get(stage, 2) != GPU) {
+                words += count / 2u + 3u;
+                continue;
+            }
+            const uint8_t *next = p->sections[DATA].bytes + get(stage, 3);
+            const size_t next_bytes = (size_t)count * 4u;
+            if (next_bytes != bytes || (image != next && memcmp(image, next, bytes))) {
+                ++batches;
+                image = next;
+                bytes = next_bytes;
+            }
+            const uint32_t jobs = get(stage, 6);
+            words += 3u + (uint64_t)jobs * 6u; /* Includes all page-change fences. */
+        }
+    }
+    if (!batches)
+        batches = 1;
+    /* Charge fences to launches. Different GPU images guarantee at least
+       these batches. Extra CMDQ splits can only lower the mean density. */
+    return words < batches * (KV_CMDQ_MIN_WORDS_PER_START - 2u);
+}
+
 static int execute_auto(const ysyx_program_t *p, const ysyx_hal_t *hal, uint32_t start,
                         uint32_t end, ysyx_stats_t *stats, FILE *trace, const char **error)
 {
@@ -1138,13 +1174,15 @@ static int execute_auto(const ysyx_program_t *p, const ysyx_hal_t *hal, uint32_t
         return fail(error, "Z15 firmware does not advertise Phase 18 CMDQ");
     z15_cmdq_plan *plan = NULL;
     ysyx_stats_t queued = {0};
-    if (mode && record_range(p, &plan, &queued, start, end, error))
-        return -1;
-    /* KV checkpoints expose outputs to the host before the next segment.
-       Small segments pay a fresh upload and doorbell on every checkpoint. */
     const char *selection = getenv("YSYX_EXEC_MODE");
-    enum { KV_CMDQ_MIN_WORDS_PER_START = 128 };
-    if (plan && p->kv_steps && (!selection || !strcmp(selection, "auto")) &&
+    const int auto_kv = mode && p->kv_steps && (!selection || !strcmp(selection, "auto"));
+    if (auto_kv && kv_segment_sparse(p, start, end)) {
+        if (trace || getenv("YSYX_CMDQ_STATS"))
+            fputs("CMDQ auto: sparse KV segment uses MMIO (recording skipped)\n", trace ? trace : stderr);
+    } else if (mode && record_range(p, &plan, &queued, start, end, error)) {
+        return -1;
+    }
+    if (plan && auto_kv &&
         z15_cmdq_count(plan) < z15_cmdq_batches(plan) * KV_CMDQ_MIN_WORDS_PER_START) {
         if (trace || getenv("YSYX_CMDQ_STATS"))
             fprintf(trace ? trace : stderr, "CMDQ auto: KV segment uses MMIO (words=%u starts=%zu)\n",

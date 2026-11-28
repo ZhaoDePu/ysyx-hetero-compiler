@@ -234,6 +234,18 @@ static int turn(session *chat, const char *prompt, const options *o, FILE *csv)
                         submit_after.doorbells - submit_before.doorbells,
                         submit_after.host_writes - submit_before.host_writes,
                         submit_after.host_reads - submit_before.host_reads);
+                static const char *const names[VALENCE_READ_KINDS] = {
+                    "qkv", "o_proj", "gate_up", "down_proj", "lm_head", "other"
+                };
+                uint64_t read_bytes = 0;
+                for (unsigned i = 0; i < VALENCE_READ_KINDS; ++i) {
+                    const uint64_t bytes = submit_after.read_bytes[i] - submit_before.read_bytes[i];
+                    const uint64_t calls = submit_after.read_calls[i] - submit_before.read_calls[i];
+                    read_bytes += bytes;
+                    fprintf(stderr, " read_%s_bytes=%" PRIu64 " read_%s_calls=%" PRIu64,
+                            names[i], bytes, names[i], calls);
+                }
+                fprintf(stderr, " host_read_bytes=%" PRIu64, read_bytes);
             }
 #endif
             fputc('\n', stderr);

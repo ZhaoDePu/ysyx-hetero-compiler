@@ -44,6 +44,8 @@ typedef struct {
                                 const int8_t *, int32_t *);
     int (*project_block16_wide)(void *, const valence_block16_projection *, unsigned,
                                 unsigned, unsigned, const int8_t *);
+    int (*project_block16_reduce)(void *, const valence_block16_projection *, unsigned,
+                                  unsigned, const int8_t *);
     int (*project_block16_pair)(void *, const valence_block16_projection *, unsigned, const int8_t *);
 } c12_qwen_device;
 

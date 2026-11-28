@@ -37,6 +37,95 @@ def make_residual_image():
     return program.image(), entries
 
 
+def make_block16_reduce_image():
+    """Reduce group-major dot products with token-local Q0.8 RNE gains."""
+    p = Program(None)
+    entries = []
+    for warp in range(4):
+        entries.append(4 * len(p.words))
+        p.li(15, warp * 16)
+        p.jump("entry")
+    p.label("entry")
+    p.emit(0xCC3022F3)                  # x5 = lane
+    p.arithmetic(5, 5, 15)
+    p.li(14, 0x10000)                   # fixed coefficient page
+    p.load(3, 14, "int32")               # output width
+    p.load(4, 14, "int32", 4)            # K groups times planes
+    p.addi(14, 14, 32)
+    p.addi(1, 3, 2, f3=1)              # raw dot row stride
+    p.addi(2, 3, 2, f3=5)              # four bytes per OC16 coefficient
+    p.label("channel")
+    p.branch(7, 5, 3, "exit")
+    p.addi(6, 5, 2, f3=1)
+    p.addi(7, 5, 4, f3=5)
+    p.addi(7, 7, 2, f3=1)
+    p.arithmetic(7, 7, 14)
+    p.li(8, 0)
+    p.addi(11, 4, 0)
+    p.label("reduce")
+    p.load(9, 6, "int32")
+    p.load(10, 7, "int32")
+    p.arithmetic(9, 9, 10, f7=1)
+    # For two's complement p, RNE(p/256) = (p + 127 + ((p >> 8) & 1)) >> 8.
+    p.addi(10, 9, 0x408, f3=5)
+    p.addi(10, 10, 1, f3=7)
+    p.addi(9, 9, 127)
+    p.arithmetic(9, 9, 10)
+    p.addi(9, 9, 0x408, f3=5)
+    p.arithmetic(8, 8, 9)
+    p.arithmetic(6, 6, 1)
+    p.arithmetic(7, 7, 2)
+    p.addi(11, 11, -1)
+    p.branch(1, 11, 0, "reduce")
+    p.addi(6, 5, 2, f3=1)
+    p.store(8, 6, "int32")
+    p.addi(5, 5, 64)
+    p.jump("channel")
+    p.label("exit")
+    p.emit(_EXIT)
+    return p.image(), entries
+
+
+def make_pack21_image():
+    """Pack three signed INT21 group dots in two little-endian words."""
+    p = Program(None)
+    entries = []
+    for warp in range(4):
+        entries.append(4 * len(p.words))
+        p.li(15, warp * 16)
+        p.jump("entry")
+    p.label("entry")
+    p.emit(0xCC3022F3)
+    p.arithmetic(5, 5, 15)
+    p.li(4, 0x20000)
+    p.load(1, 4, "int32")              # number of triples
+    p.li(2, 0x10000)
+    p.label("triple")
+    p.branch(7, 5, 1, "exit")
+    p.addi(6, 5, 3, f3=1)
+    p.addi(7, 5, 2, f3=1)
+    p.arithmetic(7, 6, 7)
+    p.load(8, 7, "int32")
+    p.load(9, 7, "int32", 4)
+    p.load(10, 7, "int32", 8)
+    p.addi(8, 8, 11, f3=1)
+    p.addi(8, 8, 11, f3=5)
+    p.addi(11, 9, 21, f3=1)
+    p.arithmetic(8, 8, 11, f3=6)
+    p.addi(9, 9, 11, f3=1)
+    p.addi(9, 9, 22, f3=5)
+    p.addi(10, 10, 10, f3=1)
+    p.arithmetic(9, 9, 10, f3=6)
+    p.arithmetic(6, 6, 2)
+    p.store(8, 6, "int32")
+    p.store(9, 6, "int32", 4)
+    p.addi(5, 5, 64)
+    p.jump("triple")
+    p.label("exit")
+    p.emit(_EXIT)
+    return p.image(), entries
+
+
 def emit_kernel(name, words, entries):
     print(f"static const uint32_t {name}_words[] = {{")
     for first in range(0, len(words), 8):
@@ -53,6 +142,10 @@ def main():
     emit_kernel("c11b_rope", words, [job["entry"] for job in jobs])
     words, entries = make_residual_image()
     emit_kernel("c12_residual", words, entries)
+    words, entries = make_block16_reduce_image()
+    emit_kernel("c18b_reduce", words, entries)
+    words, entries = make_pack21_image()
+    emit_kernel("c18b_pack21", words, entries)
 
 
 if __name__ == "__main__":

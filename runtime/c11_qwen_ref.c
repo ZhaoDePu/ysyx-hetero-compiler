@@ -844,9 +844,30 @@ static void apply_partials(const matrix *mat, const activation *input, const int
     }
 }
 
+static int block16_reduce(qwen_reference *m, const matrix *const *mat, const activation *input,
+                          int32_t *const *out, unsigned count)
+{
+    valence_block16_projection jobs[2];
+    uint64_t units[2][QWEN_INTER / 16];
+    uint16_t coefficients[2][2 * (QWEN_INTER / 16) * (QWEN_HIDDEN / 64)];
+    int32_t sums[2][QWEN_INTER];
+    for (unsigned i = 0; i < count; ++i) {
+        block16_coefficients(mat[i], input, units[i], coefficients[i]);
+        jobs[i] = (valence_block16_projection){mat[i]->packed, mat[i]->fine, coefficients[i],
+                                              sums[i], mat[i]->outputs};
+    }
+    if (m->c12_device.project_block16_reduce(m->c12_device.ctx, jobs, count, m->group, input->a8))
+        return -1;
+    for (unsigned i = 0; i < count; ++i)
+        block16_finish(mat[i], sums[i], units[i], out[i]);
+    return 0;
+}
+
 static int block16_wide(qwen_reference *m, const matrix *const *mat, const activation *input,
                         int32_t *const *out, unsigned count, unsigned rows, const int8_t *grouped)
 {
+    if (rows == 1 && m->c12_device.project_block16_reduce)
+        return block16_reduce(m, mat, input, out, count);
     valence_block16_projection jobs[2];
     int32_t *buffer = m->c12_partials;
     const unsigned groups = QWEN_HIDDEN / m->group;
