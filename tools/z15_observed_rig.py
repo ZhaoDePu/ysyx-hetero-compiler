@@ -86,7 +86,7 @@ def observe(source, gpu_step=2, gpu_divisor=3, *, p17=False, p19a=False, p20a=Fa
         steady_hp=true;""")
         result = substitute(result, "    unsigned transactions=0;", """    unsigned transactions=0;
     uint64_t dma_sizes[2]={}, dma_counts[2]={};
-    unsigned lite_slverr=0;
+    unsigned lite_slverr=0, dualhp_writes=0;
     bool previous_dma_pending=false;""")
         result = substitute(result, "        if(dut.aresetn) {",
                             "        sample_engines();\n    }\n\n    void sample_engines() {\n        if(dut.aresetn) {")
@@ -105,6 +105,8 @@ def observe(source, gpu_step=2, gpu_divisor=3, *, p17=False, p19a=False, p20a=Fa
                             """            const bool tma=r->z15_bd_axi_shell__DOT__implementation__DOT__tma_operation_busy &&
                 (r->z15_bd_axi_shell__DOT__implementation__DOT__tma__DOT__state==4 ||
                  r->z15_bd_axi_shell__DOT__implementation__DOT__tma_hp1__DOT__state==4);""")
+        result = substitute(result, "        dut.s_axi_awaddr=address;",
+                            "        dualhp_writes+=address==0x1b0;\n        dut.s_axi_awaddr=address;")
         result = substitute(result, "if(sample.b) {dut.s_axi_bready=0; return sample.bresp;}",
                             "if(sample.b) {dut.s_axi_bready=0; lite_slverr+=sample.bresp==2; return sample.bresp;}")
         result = substitute(result, '                require(sample.rresp==0,"AXI-Lite R error");',

@@ -20,6 +20,9 @@ typedef struct {
 
 /* The caller still owns hal if attach fails. Controlled is true for simulation. */
 int z15_dualhp_attach(ysyx_hal_t *hal, int controlled, const char **error);
+int z15_dualhp_attach_policy(ysyx_hal_t *, int controlled, int eligible, const char **);
+int z15_linux_open_policy(ysyx_hal_t *, const char *, const char *, int eligible, const char **);
+int z15_verilator_open_policy(ysyx_hal_t *, int eligible, const char **);
 /* The paired benchmark must verify capability even for its mode-0 baseline. */
 int z15_dualhp_bench_attach(ysyx_hal_t *hal, const char **error);
 int z15_dualhp_set(ysyx_hal_t *hal, uint32_t mode);
@@ -28,6 +31,8 @@ void z15_dualhp_report(FILE *out, const char *phase, const z15_hp1_stats *before
                        const z15_hp1_stats *after);
 int z15_dualhp_finish(ysyx_hal_t *hal);
 int z15_dualhp_interrupted(void);
+int z15_session_guard(ysyx_hal_t *guard, const ysyx_hal_t *hal);
+int z15_session_drain(const ysyx_hal_t *hal);
 const ysyx_hal_t *z15_dualhp_raw(const ysyx_hal_t *hal);
 
 #ifdef __cplusplus

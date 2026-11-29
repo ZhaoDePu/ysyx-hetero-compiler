@@ -49,7 +49,7 @@ $(OUT)/c11b_rope_words.h: ../tools/c11b_emit_rope.py ../hetero_compiler/c11_qwen
 	cd .. && python3 -B -m tools.c11b_emit_rope > "$@.tmp"
 	mv -f -- "$@.tmp" "$@"
 
-$(OUT)/c11b_qwen_z15.o: c11b_qwen_z15.c c11b_qwen_z15_cmdq.h z15_cmdq.h c11b_qwen_ops.h c12_qwen_ref.h $(OUT)/c11b_rope_words.h
+$(OUT)/c11b_qwen_z15.o: c11b_qwen_z15.c c20_qwen_g11b.inc gpu/c20_g11b_layout.h gpu/c20_g11b_words.h c11b_qwen_z15_cmdq.h z15_cmdq.h c11b_qwen_ops.h c12_qwen_ref.h $(OUT)/c11b_rope_words.h
 	$(CC) $(CFLAGS) -I"$(OUT)" -c "$<" -o "$@"
 
 $(OUT)/c11b_qwen_ref.o: c11_qwen_ref.c c11_qwen_ref.h c12_qwen_ref.h c12_qwen_cache.h c11b_reference.inc c11b_qwen_ops.h
@@ -109,3 +109,10 @@ $(OUT)/z15_dualhp_bench: $(addprefix $(OUT)/,z15_dualhp_bench.o z15_dualhp.o hal
 
 $(OUT)/z15_dualhp_bench.o: z15_dualhp.h z15_cmdq.h
 $(addprefix $(OUT)/,hal_verilator_z15.o c12_qwen_rtl.o c10_benchmark.o ysyx_run.o): z15_dualhp.h
+
+$(OUT)/c20_g11b_rtl.o: tests/c20_g11b_rtl.c gpu/c20_g11b_layout.h gpu/c20_g11b_words.h ysyx_rt.h z15_dualhp.h
+	$(CC) $(CFLAGS) -I. -c "$<" -o "$@"
+
+$(OUT)/c20_g11b_rtl: $(addprefix $(OUT)/,c20_g11b_rtl.o hal_verilator_z15.o z15_dualhp.o) $(RTL_OBJECTS)
+	$(CXX) -pthread $^ -lm -o "$@.tmp"
+	mv -f -- "$@.tmp" "$@"

@@ -240,17 +240,17 @@ static int reject_fixture(const options_t *options)
     return pass ? 0 : -1;
 }
 
-static int open_backend(const options_t *options, ysyx_hal_t *hal, const char **error)
+static int open_backend(const options_t *options, ysyx_hal_t *hal, int eligible, const char **error)
 {
     switch (options->backend) {
     case LINUX:
-        return ysyx_hal_linux_open(hal, options->control, options->dma, error);
+        return z15_linux_open_policy(hal, options->control, options->dma, eligible, error);
     case REFERENCE:
         return options->phase17 ? ysyx_hal_reference_p17_open(hal, error) :
                                   ysyx_hal_reference_c6_open(hal, error);
     case VERILATOR:
 #ifdef YSYX_WITH_VERILATOR
-        return ysyx_hal_verilator_open(hal, error);
+        return z15_verilator_open_policy(hal, eligible, error);
 #else
         *error = "this binary was built without the Verilator HAL";
         return -1;
@@ -484,7 +484,7 @@ static void print_row(const options_t *options, const frame_t *frame, unsigned i
            options->backend == VERILATOR ? "0" : "", s->invalid_dma_descriptors);
 }
 
-static int benchmark(const options_t *options, const ysyx_hal_t *hal)
+static int benchmark(const options_t *options)
 {
     fixture_t *fixture = calloc(1, sizeof(*fixture));
     if (!fixture)
@@ -492,11 +492,16 @@ static int benchmark(const options_t *options, const ysyx_hal_t *hal)
     int rc = -1;
     uint8_t *buffer = NULL;
     ysyx_c10_session_t *resident = NULL;
+    ysyx_hal_t session = {0};
+    const ysyx_hal_t *hal = &session;
     const char *error = NULL;
     if (open_fixture(fixture, options->directory, options->phase17)) {
         fputs("fixture program, io.tsv or tensor file is invalid\n", stderr);
         goto done;
     }
+    if (open_backend(options, &session, ysyx_program_dualhp_eligible(fixture->program), &error) ||
+        probe(hal, options->selftest, 1))
+        goto done;
     uint32_t kv_steps = ysyx_kv_step_count(fixture->program);
     buffer = malloc(fixture->max_output);
     if (!buffer || (!kv_steps && ysyx_c10_session_open(fixture->program, hal, &resident, &error)))
@@ -535,6 +540,11 @@ done:
     if (error)
         fprintf(stderr, "%s\n", error);
     ysyx_c10_session_close(resident);
+    if (hal->close) {
+        if (z15_dualhp_finish(&session))
+            rc = -1;
+        hal->close(hal->ctx);
+    }
     free(buffer);
     close_fixture(fixture);
     free(fixture);
@@ -613,16 +623,16 @@ int main(int argc, char **argv)
     }
     if (options.reject)
         return reject_fixture(&options) ? 1 : 0;
+    if (options.directory)
+        return benchmark(&options) ? 1 : 0;
     ysyx_hal_t hal = {0};
     const char *error = NULL;
-    if (open_backend(&options, &hal, &error)) {
+    if (open_backend(&options, &hal, 0, &error)) {
         fprintf(stderr, "cannot open HAL: %s\n", error ? error : "unknown error");
         return 1;
     }
     int rc = probe(&hal, options.selftest, options.directory || options.scan_clock);
-    if (!rc && options.directory)
-        rc = benchmark(&options, &hal);
-    else if (!rc && options.scan_clock)
+    if (!rc && options.scan_clock)
         rc = detect_clock(&hal);
     if (hal.close) {
         if (z15_dualhp_finish(&hal))

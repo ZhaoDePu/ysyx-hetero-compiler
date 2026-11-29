@@ -47,6 +47,9 @@ typedef struct {
     int (*project_block16_reduce)(void *, const valence_block16_projection *, unsigned,
                                   unsigned, const int8_t *);
     int (*project_block16_pair)(void *, const valence_block16_projection *, unsigned, const int8_t *);
+    int (*g11b_norm)(void *, const int32_t *, const uint8_t *, int32_t *, int8_t *, int32_t *);
+    int (*g11b_softmax)(void *, const uint8_t *, int32_t *, unsigned, uint64_t *);
+    int (*g11b_top)(void *, const int32_t *, unsigned[2]);
 } c12_qwen_device;
 
 typedef struct {
@@ -56,6 +59,7 @@ typedef struct {
 c18c_qwen_profile c12_qwen_cpu_profile(const qwen_reference *);
 
 const int32_t *c16_qwen_prefill(qwen_reference *, const uint32_t *, unsigned);
+int c20_qwen_select(const qwen_reference *, int suppress_stop, unsigned *id);
 int c14_qwen_block16(const qwen_reference *);
 int c12_qwen_mixed(const qwen_reference *);
 int c12_qwen_cache_bits(qwen_reference *, unsigned);

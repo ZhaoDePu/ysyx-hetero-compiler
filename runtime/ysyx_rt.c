@@ -2,6 +2,7 @@
 #include "c10_session_core.h"
 #include "z15_regs.h"
 #include "z15_cmdq.h"
+#include "z15_dualhp.h"
 
 #include <inttypes.h>
 #include <sched.h>
@@ -987,6 +988,19 @@ static int kv_all_sparse(const ysyx_program_t *p)
     }
     return first == p->sections[COMMANDS].count ||
            kv_segment_sparse(p, first, p->sections[COMMANDS].count);
+}
+
+int ysyx_program_dualhp_eligible(const ysyx_program_t *p)
+{
+    if (!p || (kv_auto(p) && kv_all_sparse(p)))
+        return 0;
+    for (uint32_t i = 0; i < p->sections[COMMANDS].count; ++i) {
+        const uint8_t *command = record(p, COMMANDS, i);
+        if (get(command, 0) == DMA &&
+            get(record(p, MOVES, get(command, 1)), 3) >= Z15_DUAL_HP_MIN_BYTES)
+            return 1;
+    }
+    return 0;
 }
 
 static int attach(const ysyx_program_t *p, const ysyx_hal_t *hal, const ysyx_input_t *inputs,

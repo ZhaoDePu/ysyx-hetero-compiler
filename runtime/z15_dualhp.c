@@ -11,7 +11,7 @@
 
 typedef struct {
     ysyx_hal_t raw;
-    int reset_needed, fault_reported, signal_reported;
+    int watch_hp, reset_needed, fault_reported, signal_reported;
     struct sigaction previous_int, previous_term;
 } dualhp;
 
@@ -62,8 +62,8 @@ static int controlled_read(void *opaque, uint32_t reg, uint32_t *value)
     dualhp *d = opaque;
     if (z15_dualhp_interrupted() || read_raw(d, reg, value))
         return -1;
-    if (reg == Z15_ERROR || (reg == CMDQ_STATUS && !(*value & CMDQ_BUSY)) ||
-        (reg == Z15_TMA_STATUS && !(*value & Z15_TMA_BUSY)))
+    if (d->watch_hp && (reg == Z15_ERROR || (reg == CMDQ_STATUS && !(*value & CMDQ_BUSY)) ||
+        (reg == Z15_TMA_STATUS && !(*value & Z15_TMA_BUSY))))
         return check_fault(d);
     return 0;
 }
@@ -100,23 +100,23 @@ static void controlled_observe(void *opaque, ysyx_observation_t *stats)
     d->raw.observe(d->raw.ctx, stats);
 }
 
-static int drain(dualhp *d, uint32_t *ctrl)
+static int drain(const dualhp *d, uint32_t *ctrl)
 {
     struct timespec start, now;
     if (clock_gettime(CLOCK_MONOTONIC, &start))
         return -1;
-    for (;;) {
+    for (unsigned attempt = 0;; ++attempt) {
         uint32_t engines, cmdq, tma, slots;
         if (read_raw(d, Z15_STATUS, &engines) || read_raw(d, CMDQ_STATUS, &cmdq) ||
             read_raw(d, Z15_TMA_STATUS, &tma) || read_raw(d, Z15_GPU_SLOTS, &slots) ||
-            read_raw(d, Z15_DUAL_HP_CTRL, ctrl))
+            (d->watch_hp && read_raw(d, Z15_DUAL_HP_CTRL, ctrl)))
             return -1;
         if (!(engines & (Z15_NPU_BUSY | Z15_GPU_BUSY | Z15_DMA_BUSY)) &&
             !(cmdq & CMDQ_BUSY) && !(tma & Z15_TMA_BUSY) &&
             !(slots & Z15_GPU_PENDING) && !(*ctrl & Z15_DUAL_HP_BUSY))
             return 0;
-        if (clock_gettime(CLOCK_MONOTONIC, &now) ||
-            now.tv_sec - start.tv_sec > 10) {
+        if ((d->raw.observe && attempt >= 1000000u) ||
+            (!d->raw.observe && (clock_gettime(CLOCK_MONOTONIC, &now) || now.tv_sec - start.tv_sec > 10))) {
             fputs("Z15_DUAL_HP_BUSY: engines did not drain before mode change\n", stderr);
             return -1;
         }
@@ -156,7 +156,8 @@ static int change_mode(dualhp *d, uint32_t mode)
 
 static int finish(dualhp *d)
 {
-    const int rc = d->reset_needed ? change_mode(d, 0) : 0;
+    uint32_t ctrl = 0;
+    const int rc = d->reset_needed ? change_mode(d, 0) : !d->watch_hp ? drain(d, &ctrl) : 0;
     if (d->reset_needed)
         fputs("Z15_DUAL_HP_CLEANUP_ERROR: could not verify hardware mode 0\n", stderr);
     if (interrupted && !d->signal_reported) {
@@ -191,10 +192,10 @@ static int supported(const ysyx_hal_t *hal)
            !hal->mmio_read32(hal->ctx, Z15_CAP_FLAGS, &flags) && (flags & required) == required;
 }
 
-static int attach(ysyx_hal_t *hal, unsigned mode, int optional, const char **error)
+static int attach(ysyx_hal_t *hal, unsigned mode, int optional, int watch_hp, const char **error)
 {
     const char *why = "Z15_DUAL_HP_UNSUPPORTED: a ready Phase 20A shell with dual HP1 is required";
-    if (!supported(hal)) {
+    if (watch_hp && !supported(hal)) {
         if (optional)
             return 0;
         goto failed;
@@ -206,6 +207,7 @@ static int attach(ysyx_hal_t *hal, unsigned mode, int optional, const char **err
     if (!d)
         goto failed;
     d->raw = *hal;
+    d->watch_hp = watch_hp;
     struct sigaction action = {0};
     action.sa_handler = request_stop;
     sigemptyset(&action.sa_mask);
@@ -220,7 +222,7 @@ static int attach(ysyx_hal_t *hal, unsigned mode, int optional, const char **err
     }
     active = d;
     why = "Z15_DUAL_HP_SETUP: mode change or HP1 health check failed";
-    if (change_mode(d, mode)) {
+    if (watch_hp && change_mode(d, mode)) {
         finish(d);
         sigaction(SIGINT, &d->previous_int, NULL);
         sigaction(SIGTERM, &d->previous_term, NULL);
@@ -246,17 +248,25 @@ failed:
 
 int z15_dualhp_attach(ysyx_hal_t *hal, int controlled, const char **error)
 {
+    return z15_dualhp_attach_policy(hal, controlled, 1, error);
+}
+
+int z15_dualhp_attach_policy(ysyx_hal_t *hal, int controlled, int eligible, const char **error)
+{
     const char *mode = getenv("YSYX_DUAL_HP");
     if (!mode || !strcmp(mode, "off"))
         return 0;
     if (!strcmp(mode, "auto")) {
+        const char *exec = getenv("YSYX_EXEC_MODE");
+        if (!eligible || (exec && !strcmp(exec, "mmio")))
+            return 0;
         const char *ready = getenv("YSYX_DUAL_HP_READY");
         if (!controlled && (!ready || strcmp(ready, "1")))
             return 0;
-        return attach(hal, 1, 1, error);
+        return attach(hal, 1, 1, 1, error);
     }
     if (!strcmp(mode, "on") || !strcmp(mode, "stripe4k"))
-        return attach(hal, !strcmp(mode, "on") ? 1u : 3u, 0, error);
+        return attach(hal, !strcmp(mode, "on") ? 1u : 3u, 0, 1, error);
     if (error)
         *error = "YSYX_DUAL_HP requires off, auto, on or stripe4k";
     return -1;
@@ -264,12 +274,15 @@ int z15_dualhp_attach(ysyx_hal_t *hal, int controlled, const char **error)
 
 int z15_dualhp_bench_attach(ysyx_hal_t *hal, const char **error)
 {
-    return hal->mmio_read32 == controlled_read ? -1 : attach(hal, 0, 0, error);
+    return hal->mmio_read32 == controlled_read ? -1 : attach(hal, 0, 0, 1, error);
 }
 
 int z15_dualhp_set(ysyx_hal_t *hal, uint32_t mode)
 {
-    return hal->mmio_read32 == controlled_read ? change_mode(hal->ctx, mode) : -1;
+    if (hal->mmio_read32 != controlled_read)
+        return -1;
+    dualhp *d = hal->ctx;
+    return d->watch_hp ? change_mode(d, mode) : -1;
 }
 
 int z15_dualhp_stats(const ysyx_hal_t *hal, z15_hp1_stats *stats)
@@ -279,6 +292,8 @@ int z15_dualhp_stats(const ysyx_hal_t *hal, z15_hp1_stats *stats)
         return 0;
     dualhp *d = hal->ctx;
     uint32_t ctrl;
+    if (!d->watch_hp)
+        return 0;
     if (z15_dualhp_interrupted() || read_raw(d, Z15_DUAL_HP_CTRL, &ctrl) ||
         read_raw(d, Z15_HP1_READ_BEATS, &stats->reads) ||
         read_raw(d, Z15_HP1_WRITE_BEATS, &stats->writes) ||
@@ -306,4 +321,27 @@ int z15_dualhp_finish(ysyx_hal_t *hal)
 const ysyx_hal_t *z15_dualhp_raw(const ysyx_hal_t *hal)
 {
     return hal->mmio_read32 == controlled_read ? &((dualhp *)hal->ctx)->raw : hal;
+}
+
+
+int z15_session_guard(ysyx_hal_t *guard, const ysyx_hal_t *hal)
+{
+    if (hal->mmio_read32 == controlled_read)
+        return 0;
+    *guard = *hal;
+    guard->close = NULL;
+    const char *error = NULL;
+    if (attach(guard, 0, 0, 0, &error)) {
+        if (error)
+            fprintf(stderr, "%s\n", error);
+        return -1;
+    }
+    return 1;
+}
+
+int z15_session_drain(const ysyx_hal_t *hal)
+{
+    uint32_t ctrl = 0;
+    const dualhp local = {.raw = *hal};
+    return drain(hal->mmio_read32 == controlled_read ? hal->ctx : &local, &ctrl);
 }

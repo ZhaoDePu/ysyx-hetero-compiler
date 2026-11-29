@@ -3,6 +3,7 @@
 #include "c18c_profile.h"
 #include "c11_qwen_ref.h"
 #include "c12_qwen_ref.h"
+#include "gpu/c20_g11b_layout.h"
 #include "c12_qwen_cache.h"
 
 #include <fcntl.h>
@@ -39,6 +40,9 @@ struct qwen_reference {
     c18c_qwen_profile profile;
     uint8_t *packed_kv;
     c12_qwen_device c12_device;
+    int32_t *g11b_score_buffer;
+    unsigned g11b_picks[2];
+    int g11b_picks_valid;
     c12_qwen_capture *c12_capture, *prefill_trace;
     unsigned trace_start, trace_count;
     unsigned c12_layer;
@@ -290,6 +294,7 @@ void qwen_reference_close(qwen_reference *m)
     free(m->keys);
     free(m->values);
     free(m->scores);
+    free(m->g11b_score_buffer);
     free(m->packed_kv);
     free(m->c12_partials);
     free(m->c12_panel);
@@ -866,6 +871,11 @@ int c12_qwen_set_device(qwen_reference *m, const c12_qwen_device *ops, uint32_t 
         m->c12_panel = malloc((size_t)C12_LM_PANEL * QWEN_HIDDEN);
     if (copy_head && !m->c12_panel)
         return -1;
+    if (ops->g11b_softmax && !m->g11b_score_buffer) {
+        m->g11b_score_buffer = calloc(C20_HEADS * C20_TOKENS, sizeof(*m->g11b_score_buffer));
+        if (!m->g11b_score_buffer)
+            return -1;
+    }
     m->c12_device = *ops;
     m->c12_hardware_layers = layers;
     return 0;
@@ -1132,11 +1142,81 @@ static int add_residual(qwen_reference *m, unsigned layer)
     return 0;
 }
 
+static int q16_norm_input(qwen_reference *m, unsigned layer, const uint8_t *gamma,
+                          activation *input, int capture)
+{
+    const int pl = m->grouped_a8 && m->group == 64 && m->c12_device.g11b_norm &&
+                   (m->c12_hardware_layers & (UINT32_C(1) << layer));
+    if (pl) {
+        input->grouped = 1;
+        input->scale = 1;
+        return m->c12_device.g11b_norm(m->c12_device.ctx, m->x, gamma,
+                                       capture ? m->norm : NULL, input->a8, input->groups);
+    }
+    const uint64_t stamp = c18c_stamp(m->profile_enabled);
+    rms(m->x, gamma, m->norm);
+    quantize_q16(m, input, m->norm, QWEN_HIDDEN);
+    c18c_add(&m->profile.norm_quant_ns, stamp);
+    return 0;
+}
+
+static int g11b_attention(qwen_reference *m, unsigned layer, const int32_t *keys,
+                          const int32_t *values)
+{
+    const unsigned count = m->position + 1, stride = (count + 15) & ~15u;
+    if (!m->c12_device.g11b_softmax || count > C20_TOKENS ||
+        !(m->c12_hardware_layers & (UINT32_C(1) << layer))) {
+        causal_attention(m, keys, values);
+        return 0;
+    }
+    int32_t *scores = m->g11b_score_buffer;
+    for (unsigned h = 0; h < QWEN_HEADS; ++h) {
+        const unsigned kv = (h / (QWEN_HEADS / QWEN_KV_HEADS)) * QWEN_HEAD_DIM;
+        const int32_t *q = m->q + h * QWEN_HEAD_DIM;
+        for (unsigned i = 0; i < count; ++i) {
+            const int64_t dot = c17_dot(q, keys + i * KV_WIDTH + kv, QWEN_HEAD_DIM);
+            scores[h * stride + i] = bounded(rounded(dot, 8 * QWEN_Q16));
+        }
+    }
+    uint64_t totals[16];
+    if (m->c12_device.g11b_softmax(m->c12_device.ctx, m->exp, scores, count, totals))
+        return -1;
+    for (unsigned h = 0; h < QWEN_HEADS; ++h) {
+        const unsigned kv = (h / (QWEN_HEADS / QWEN_KV_HEADS)) * QWEN_HEAD_DIM;
+        const int64_t total = (int64_t)totals[h];
+        int64_t mix[QWEN_HEAD_DIM] = {0};
+        for (unsigned i = 0; i < count; ++i) {
+            const int32_t weight = scores[h * stride + i];
+            c17_accumulate(mix, values + i * KV_WIDTH + kv, weight, QWEN_HEAD_DIM);
+        }
+        if (!total)
+            return -1;
+        for (unsigned d = 0; d < QWEN_HEAD_DIM; ++d)
+            m->mix[h * QWEN_HEAD_DIM + d] = bounded(rounded(mix[d], total));
+    }
+    return 0;
+}
+
+int c20_qwen_select(const qwen_reference *m, int suppress_stop, unsigned *id)
+{
+    if (!m || !m->g11b_picks_valid)
+        return 0;
+    *id = m->g11b_picks[!!suppress_stop];
+    return 1;
+}
+
 static int emit_logits(qwen_reference *m, activation *input)
 {
-    rms(m->x, m->rms, m->norm);
-    quantize_q16(m, input, m->norm, QWEN_HIDDEN);
-    return project_q16(m, &m->embedding, input, m->logits, QWEN_LAYERS);
+    m->g11b_picks_valid = 0;
+    if (q16_norm_input(m, QWEN_LAYERS, m->rms, input, 0) ||
+        project_q16(m, &m->embedding, input, m->logits, QWEN_LAYERS))
+        return -1;
+    if (m->c12_device.g11b_top && (m->c12_hardware_layers & (UINT32_C(1) << QWEN_LAYERS))) {
+        if (m->c12_device.g11b_top(m->c12_device.ctx, m->logits, m->g11b_picks))
+            return -1;
+        m->g11b_picks_valid = 1;
+    }
+    return 0;
 }
 
 static const int32_t *process_q16(qwen_reference *m, unsigned token, int logits)
@@ -1148,17 +1228,16 @@ static const int32_t *process_q16(qwen_reference *m, unsigned token, int logits)
     const uint8_t *rope = m->rope + (size_t)m->position * QWEN_HEAD_DIM * 4;
     for (unsigned i = 0; i < QWEN_LAYERS; ++i) {
         const block *b = m->layer + i;
-        uint64_t begin = c18c_stamp(m->profile_enabled);
-        rms(m->x, b->rms_in, m->norm);
-        if (i == 0 && m->vectors)
+        const int capture_norm = i == 0 && m->vectors;
+        if (q16_norm_input(m, i, b->rms_in, &input, capture_norm))
+            return NULL;
+        if (capture_norm)
             captured_norm(m->vectors, 0, m->x, m->norm);
-        quantize_q16(m, &input, m->norm, QWEN_HIDDEN);
-        c18c_add(&m->profile.norm_quant_ns, begin);
         const matrix *const qkv[] = {&b->q, &b->k, &b->v};
         int32_t *const outputs[] = {m->q, m->k, m->v};
         if (project_parallel(m, &input, i, qkv, outputs, 3))
             return NULL;
-        begin = c18c_stamp(m->profile_enabled);
+        uint64_t begin = c18c_stamp(m->profile_enabled);
         if (i == 0 && m->capture)
             captured_qk(m->capture->before, m->q, m->k);
         if (m->c12_device.rope && (m->c12_hardware_layers & (UINT32_C(1) << i))) {
@@ -1182,7 +1261,8 @@ static const int32_t *process_q16(qwen_reference *m, unsigned token, int logits)
             memcpy(keys + (size_t)m->position * KV_WIDTH, m->k, sizeof(m->k));
             memcpy(values + (size_t)m->position * KV_WIDTH, m->v, sizeof(m->v));
         }
-        causal_attention(m, keys, values);
+        if (g11b_attention(m, i, keys, values))
+            return NULL;
         quantize_q16(m, &input, m->mix, QWEN_HIDDEN);
         c18c_add(&m->profile.attention_ns, begin);
         if (project_q16(m, &b->o, &input, m->norm, i))
@@ -1190,12 +1270,10 @@ static const int32_t *process_q16(qwen_reference *m, unsigned token, int logits)
         if (add_residual(m, i))
             return NULL;
 
-        begin = c18c_stamp(m->profile_enabled);
-        rms(m->x, b->rms_ffn, m->norm);
-        if (i == 0 && m->vectors)
+        if (q16_norm_input(m, i, b->rms_ffn, &input, capture_norm))
+            return NULL;
+        if (capture_norm)
             captured_norm(m->vectors, 1, m->x, m->norm);
-        quantize_q16(m, &input, m->norm, QWEN_HIDDEN);
-        c18c_add(&m->profile.norm_quant_ns, begin);
         if (project_gate_up(m, b, &input, i))
             return NULL;
         if (i == 0 && m->vectors) {

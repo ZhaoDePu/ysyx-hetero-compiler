@@ -152,6 +152,10 @@ int main(void)
     model stopped = {.flags = flags};
     hal = device(&stopped);
     CHECK(!setenv("YSYX_DUAL_HP", "auto", 1) && !setenv("YSYX_DUAL_HP_READY", "1", 1));
+    CHECK(!z15_dualhp_attach_policy(&hal, 0, 0, &error) && !stopped.aperture_reads && !stopped.mode_writes);
+    CHECK(!setenv("YSYX_EXEC_MODE", "mmio", 1));
+    CHECK(!z15_dualhp_attach_policy(&hal, 0, 1, &error) && !stopped.aperture_reads && !stopped.mode_writes);
+    CHECK(!unsetenv("YSYX_EXEC_MODE"));
     CHECK(!z15_dualhp_attach(&hal, 0, &error) && stopped.ctrl == 1);
     CHECK(!raise(SIGINT) && z15_dualhp_interrupted());
     CHECK(!raise(SIGTERM) && z15_dualhp_interrupted());
@@ -159,6 +163,17 @@ int main(void)
     hal.close(hal.ctx);
     CHECK(!stopped.ctrl && stopped.mode_writes == 2 && stopped.raw_closed == 1);
     CHECK(!z15_dualhp_interrupted());
+
+    model guarded = {.flags = flags};
+    hal = device(&guarded);
+    ysyx_hal_t guard = {0};
+    CHECK(z15_session_guard(&guard, &hal) == 1 && !guarded.aperture_reads && !guarded.mode_writes);
+    CHECK(!raise(SIGINT) && z15_dualhp_interrupted());
+    CHECK(guard.mmio_write32(guard.ctx, Z15_CTRL, Z15_START_GPU));
+    guard.close(guard.ctx);
+    CHECK(!z15_dualhp_interrupted() && !guarded.aperture_reads && !guarded.raw_closed);
+    hal.close(hal.ctx);
+    CHECK(guarded.raw_closed == 1);
 
     char *args[] = {"tool", "--dual-hp=stripe4k", "--exec-mode", "p20a-tma", "--other", NULL};
     int argc = 5;

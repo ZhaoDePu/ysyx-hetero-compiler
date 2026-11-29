@@ -50,7 +50,10 @@ int ysyx_c10_session_read(ysyx_c10_session_t *session, const char *name,
 int ysyx_c10_session_static_output(const ysyx_c10_session_t *session, const char *name);
 void ysyx_c10_session_close(ysyx_c10_session_t *session);
 
+int ysyx_program_dualhp_eligible(const ysyx_program_t *program);
+
 #ifdef __cplusplus
 }
 #endif
+
 #endif

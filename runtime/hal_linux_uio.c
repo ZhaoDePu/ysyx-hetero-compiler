@@ -452,6 +452,12 @@ static int open_cbuf(linux_hal_t *hal, const char **reason)
 
 int ysyx_hal_linux_open(ysyx_hal_t *out, const char *control_uio, const char *dma_uio, const char **error)
 {
+    return z15_linux_open_policy(out, control_uio, dma_uio, 1, error);
+}
+
+int z15_linux_open_policy(ysyx_hal_t *out, const char *control_uio, const char *dma_uio,
+                         int eligible, const char **error)
+{
     char control[MAX_PATH], dma[MAX_PATH];
     const char *reason = "Z15 sysfs UIO name or map0 physical range does not match";
     const char *mode = getenv("YSYX_DDR_BACKEND");
@@ -509,7 +515,7 @@ int ysyx_hal_linux_open(ysyx_hal_t *out, const char *control_uio, const char *dm
     if (hal->cached_cbuf)
         fprintf(stderr, "Z15 DDR backend=valence_cbuf abi=1 cacheline=64\n");
     ysyx_hal_t session = {hal, mmio_read, mmio_write, ddr_write, ddr_read, cache_sync, NULL, close_uio};
-    if (z15_dualhp_attach(&session, 0, &reason))
+    if (z15_dualhp_attach_policy(&session, 0, eligible, &reason))
         goto close_failed;
     *out = session;
     return 0;

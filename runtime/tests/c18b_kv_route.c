@@ -16,6 +16,7 @@ int main(int argc, char **argv)
     const char *error = NULL;
     assert(!ysyx_program_open(image, (size_t)length, &model, &error));
     assert(model->kv_steps > 0);
+    assert(!ysyx_program_dualhp_eligible(model));
 
     unsigned steps = 0;
     uint32_t first = 0;

@@ -51,6 +51,11 @@ static int replay_step(qwen_reference *gold, qwen_reference *sim, c11b_z15 *dev,
     if (hp_after.mode)
         z15_dualhp_report(stdout, is_decode ? "decode" : "prefill", &hp_before, &hp_after);
     *next = greedy(got);
+    unsigned picked;
+    if (c20_qwen_select(sim, 0, &picked) && picked != *next) {
+        fprintf(stderr, "G11B greedy differs: %u vs %u\n", picked, *next);
+        return -1;
+    }
     const valence_submission_stats after_submit = c11b_z15_submission_stats(dev);
     const z15_cmdq_stats queue_after = c11b_z15_queue_stats(dev);
     printf("C12_STEP layer=%u pos=%u token=%u next=%u phase=%s hidden=%zu cache=%zu "
@@ -80,6 +85,11 @@ static int replay_step(qwen_reference *gold, qwen_reference *sim, c11b_z15 *dev,
            queue_after.starts - queue_before.starts, queue_after.commands - queue_before.commands,
            queue_after.cycles - queue_before.cycles, queue_after.upload_bytes - queue_before.upload_bytes,
            ysyx_verilator_tma_tensor(hal) - before_tma);
+    uint64_t read_bytes = 0;
+    for (unsigned k = 0; k < VALENCE_READ_KINDS; ++k)
+        read_bytes += after_submit.read_bytes[k] - before_submit.read_bytes[k];
+    printf("C20_PS_IO layer=%u pos=%u h2d=%" PRIu64 " d2h=%" PRIu64 "\n",
+           layer, pos, after_submit.host_write_bytes - before_submit.host_write_bytes, read_bytes);
     return fflush(stdout);
 }
 

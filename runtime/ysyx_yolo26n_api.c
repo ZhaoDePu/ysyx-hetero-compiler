@@ -4,6 +4,7 @@
 #include "yolo26n_target.h"
 #include "hal_reference_c6.h"
 #include "c10_session.h"
+#include "z15_dualhp.h"
 #include "z15_regs.h"
 
 #include <errno.h>
@@ -137,7 +138,7 @@ static ysyx_yolo26n_ctx_t *open_target(const char *yhb_path, int use_mock_backen
         ctx->quant[v] = (uint8_t)((127u * v + 127u) / 255u);
     if (use_mock_backend) {
 #ifdef YSYX_WITH_VERILATOR
-        if (!ysyx_hal_verilator_open(&ctx->hal, &error))
+        if (!z15_verilator_open_policy(&ctx->hal, ysyx_program_dualhp_eligible(ctx->program), &error))
             return ctx;
         failure = EIO;
 #else
@@ -151,7 +152,8 @@ static ysyx_yolo26n_ctx_t *open_target(const char *yhb_path, int use_mock_backen
 #endif
     } else {
         if ((!phase17 || fpga_operating()) &&
-            !ysyx_hal_linux_open(&ctx->hal, getenv("YSYX_CONTROL_UIO"), getenv("YSYX_DMA_UIO"), &error))
+            !z15_linux_open_policy(&ctx->hal, getenv("YSYX_CONTROL_UIO"), getenv("YSYX_DMA_UIO"),
+                                   ysyx_program_dualhp_eligible(ctx->program), &error))
             return ctx;
         failure = ENODEV;
     }

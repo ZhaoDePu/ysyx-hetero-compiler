@@ -83,13 +83,14 @@ void close_sim(void *opaque)
                     " dma_ge8k_desc=%llu dma_ge8k_bytes=%llu"
                     " axi_read_bytes=%llu axi_write_bytes=%llu axi_hp1_read_bytes=%llu"
                     " axi_hp1_write_bytes=%llu simultaneous_read=%llu simultaneous_write=%llu"
-                    " slverr=%u hp1_errors=%u final_mode=%u\n",
+                    " slverr=%u hp1_errors=%u dualhp_writes=%u final_mode=%u\n",
             (unsigned long long)rig->dma_counts[0], (unsigned long long)rig->dma_sizes[0],
             (unsigned long long)rig->dma_counts[1], (unsigned long long)rig->dma_sizes[1],
             (unsigned long long)rig->ddr_read_bytes, (unsigned long long)rig->ddr_write_bytes,
             (unsigned long long)rig->hp1_read_bytes, (unsigned long long)rig->hp1_write_bytes,
             (unsigned long long)rig->read_overlap, (unsigned long long)rig->write_overlap,
             rig->lite_slverr, unsigned(rig->dut.rootp->z15_bd_axi_shell__DOT__implementation__DOT__hp1_errors),
+            rig->dualhp_writes,
             unsigned(rig->dut.rootp->z15_bd_axi_shell__DOT__implementation__DOT__dual_hp_config));
 #endif
     rig->dut.final();
@@ -99,10 +100,15 @@ void close_sim(void *opaque)
 
 extern "C" int ysyx_hal_verilator_open(ysyx_hal_t *out, const char **error)
 {
+    return z15_verilator_open_policy(out, 1, error);
+}
+
+extern "C" int z15_verilator_open_policy(ysyx_hal_t *out, int eligible, const char **error)
+{
     try {
         auto *rig = new Rig;
         ysyx_hal_t session = {rig, read_word, write_word, write_ddr, read_ddr, sync_ddr, observe, close_sim};
-        if (z15_dualhp_attach(&session, 1, error)) {
+        if (z15_dualhp_attach_policy(&session, 1, eligible, error)) {
             close_sim(rig);
             return -1;
         }

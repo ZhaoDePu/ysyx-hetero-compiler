@@ -2,6 +2,7 @@
 
 #include "z15_exec_option.h"
 #include "z15_dualhp.h"
+#include "c10_session_core.h"
 #include "ysyx_rt.h"
 #include "z15_regs.h"
 
@@ -317,14 +318,14 @@ int ysyx_run_cli(int argc, char **argv, int simulation_available)
     }
     if (!strcmp(backend, "verilator")) {
 #ifdef YSYX_WITH_VERILATOR
-        if (ysyx_hal_verilator_open(&hal, &error))
+        if (z15_verilator_open_policy(&hal, ysyx_program_dualhp_eligible(program), &error))
             goto done;
 #else
         error = "this executable was built without the Verilator HAL";
         goto done;
 #endif
     } else if (!strcmp(backend, "linux")) {
-        if (ysyx_hal_linux_open(&hal, control, dma, &error))
+        if (z15_linux_open_policy(&hal, control, dma, ysyx_program_dualhp_eligible(program), &error))
             goto done;
     } else {
         error = "unknown backend name";

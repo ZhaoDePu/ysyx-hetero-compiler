@@ -4,6 +4,7 @@
 
 #include "c12_qwen_ref.h"
 #include "z15_regs.h"
+#include "z15_dualhp.h"
 
 #include <inttypes.h>
 #include <sched.h>
@@ -44,7 +45,7 @@ enum {
 };
 
 typedef struct {
-    unsigned kind, k, group, n, weights[4], shape[4];
+    unsigned kind, k, group, n, a8_local, weights[4], shape[4];
 } static_key;
 
 typedef struct {
@@ -56,6 +57,7 @@ typedef struct {
 
 struct c11b_z15 {
     const ysyx_hal_t *hal;
+    ysyx_hal_t g11b_guard;
     c11b_ops ops;
     uint32_t ring;
     uint64_t vpu_ticks, dma_bytes, expanded_bytes, ddr_peak;
@@ -67,11 +69,12 @@ struct c11b_z15 {
     const uint8_t *resident_image;
     size_t resident_bytes;
     valence_submission_stats submissions;
-    int cmdq, p19, c19_coalesced, c17_head, queue_pending, c18_static, recording, compact_readback;
+    int cmdq, p19, c19_coalesced, g11b, g11b_a8_pending, a8_local, c17_head, queue_pending, c18_static, recording, compact_readback;
     uint32_t cache_floor;
     unsigned cache_count, repack_count, repacked[C18_REPACK_SLOTS];
     static_entry plans[C18_CACHE_ENTRIES];
     uint64_t record_dma_bytes;
+    uint64_t g11b_program_bytes, g11b_startup_bytes, g11b_norm_jobs, g11b_softmax_jobs, g11b_top_jobs;
     uint32_t record_dma_moves;
     uint8_t *repack_buffer;
     uint32_t queue_base;
@@ -85,7 +88,7 @@ static int queue_add(c11b_z15 *d, z15_cmdq_op op, uint32_t reg, uint32_t value)
 {
     if (!d->queue) {
         d->queue = z15_cmdq_create();
-        if (d->queue && d->p19)
+        if (d->queue && (d->p19 || d->g11b))
             z15_cmdq_allow_p19(d->queue);
     }
     if (!d->queue || z15_cmdq_add(d->queue, op, reg, value)) {
@@ -102,7 +105,7 @@ static int run_queue(c11b_z15 *d, z15_cmdq_plan *plan)
     const uint64_t begin = c18c_stamp(d->profile_enabled);
     int rc = z15_cmdq_run(plan, d->hal, &stats);
     c18c_add(&d->submissions.cmdq_ns, begin);
-    if (!rc && d->p19) {
+    if (!rc && (d->p19 || d->g11b)) {
         uint32_t code = 0;
         rc = d->hal->mmio_read32(d->hal->ctx, Z15_TMA_ERR, &code) || code;
         ++stats.reads;
@@ -209,6 +212,8 @@ static int wr(c11b_z15 *d, uint32_t reg, uint32_t x)
     }
     d->submissions.mmio_writes += !record;
     d->queued.writes += !record;
+    if (d->g11b && reg >= Z15_PROGRAM && reg - Z15_PROGRAM < Z15_PROGRAM_BYTES)
+        d->g11b_program_bytes += 4;
     return 0;
 }
 
@@ -285,6 +290,7 @@ static int host_write(c11b_z15 *d, unsigned where, const void *data, size_t byte
     if (rc || host_sync(d, where, bytes, YSYX_SYNC_FOR_DEVICE))
         goto failed;
     ++d->submissions.host_writes;
+    d->submissions.host_write_bytes += bytes;
     if ((uint64_t)where + bytes > d->ddr_peak)
         d->ddr_peak = (uint64_t)where + bytes;
     return 0;
@@ -599,6 +605,13 @@ static int schedule_coalesced(c11b_z15 *d, unsigned stage, unsigned weights, uns
     return slab_store(d, prior, output, n);
 }
 
+static int stage_activation(c11b_z15 *d, const int8_t *data, unsigned bytes)
+{
+    d->a8_local = d->g11b_a8_pending;
+    d->g11b_a8_pending = 0;
+    return d->a8_local ? 0 : host_write(d, d->ring, data, bytes);
+}
+
 static int schedule_grouped(c11b_z15 *d, unsigned stage, unsigned base_weight, unsigned base_result,
                             unsigned n, unsigned k, unsigned group, unsigned packed_w4,
                             unsigned weight_stride, unsigned rows, int resident_a)
@@ -609,8 +622,9 @@ static int schedule_grouped(c11b_z15 *d, unsigned stage, unsigned base_weight, u
         return schedule_tma(d, stage, base_weight, base_result, n, k, group, packed_w4, weight_stride);
     const unsigned row_bytes = packed_w4 ? group / 2 : group;
     const unsigned count = (k / group) * ((n + PANEL - 1) / PANEL);
+    resident_a |= d->a8_local;
     if (resident_a && (k * rows > NPU_B - NPU_A ||
-        dma(d, stage, NPU_A, k * rows, 0) ||
+        (!d->a8_local && dma(d, stage, NPU_A, k * rows, 0)) ||
         (count > 1 && dma(d, stage, Z15_HALF_BYTES + NPU_A, k * rows, 0))))
         return -1;
     tile previous = tensor_tile(0, n);
@@ -763,10 +777,10 @@ int c11b_z15_project_grouped(void *ctx, const uint8_t *packed, unsigned n, unsig
         base_weight = (unsigned)offset;
     else if (host_write(d, base_weight, weights, weight_bytes))
         return -1;
-    if (host_write(d, stage, a8, k))
+    if (stage_activation(d, a8, k))
         return -1;
     const int compact = k == QWEN_INTER && pack_supported(d, k, group, a8);
-    const static_key key = {.kind = 1, .k = k, .group = group, .n = n,
+    const static_key key = {.kind = 1, .a8_local = (unsigned)d->a8_local, .k = k, .group = group, .n = n,
                             .weights = {base_weight}, .shape = {bits, (unsigned)compact}};
     const unsigned bytes = (k / group) * n * sizeof(*result);
     packed_readback packed_result;
@@ -810,9 +824,9 @@ static int project_parallel(void *ctx, const valence_raw_projection *jobs, unsig
         offsets[i] = next;
         next += n * (QWEN_HIDDEN / group) * 4;
     }
-    if (next > stage + STAGE_DDR || host_write(d, stage, input, QWEN_HIDDEN))
+    if (next > stage + STAGE_DDR || stage_activation(d, input, QWEN_HIDDEN))
         return -1;
-    static_key key = {.kind = 2, .group = group, .n = count};
+    static_key key = {.kind = 2, .a8_local = (unsigned)d->a8_local, .group = group, .n = count};
     for (unsigned i = 0; i < count; ++i) {
         key.weights[i] = weights[i];
         key.shape[i] = jobs[i].rows * 16u + jobs[i].bits;
@@ -851,10 +865,10 @@ static int project_head(void *ctx, const uint8_t *weights, unsigned first, unsig
         resident_offset(d, weights, (size_t)vocab * QWEN_HIDDEN * bits / 8, &offset))
         return -1;
     offset += first * (group * bits / 8);
-    if (host_write(d, stage, input, QWEN_HIDDEN))
+    if (stage_activation(d, input, QWEN_HIDDEN))
         return -1;
     const int compact = pack_supported(d, QWEN_HIDDEN, group, input);
-    const static_key key = {.kind = 3, .k = vocab, .group = group, .n = rows,
+    const static_key key = {.kind = 3, .a8_local = (unsigned)d->a8_local, .k = vocab, .group = group, .n = rows,
                             .weights = {offset}, .shape = {bits, first, (unsigned)compact}};
     packed_readback packed_result;
     if (compact && pack_prepare(d, output, bytes, &packed_result))
@@ -883,6 +897,7 @@ static int project_rows(void *ctx, const uint8_t *weights, unsigned n, unsigned 
     const unsigned out_bytes = (k / group) * n * rows * 4u;
     const unsigned stage = d->ring;
     const unsigned output = stage + OUTPUT_OFFSET;
+    d->a8_local = 0;
     if (k * rows > OUTPUT_OFFSET || out_bytes > STAGE_DDR - OUTPUT_OFFSET ||
         host_write(d, stage, activation, k * rows) ||
         schedule_grouped(d, stage, offset, output, n, k, group, bits == 4, n, rows, 0))
@@ -945,8 +960,9 @@ static int project_block16_wide(void *ctx, const valence_block16_projection *job
         offsets[i] = output;
         output += lengths[i] * (jobs[i].fine ? 2u : 1u);
     }
-    if (output > d->queue_base || host_write(d, stage, a8, QWEN_HIDDEN * rows))
+    if (output > d->queue_base || stage_activation(d, a8, QWEN_HIDDEN * rows))
         return -1;
+    key.a8_local = (unsigned)d->a8_local;
     const int hit = rows == 1 ? cached_start(d, &key) : 0;
     if (hit < 0)
         return -1;
@@ -1516,9 +1532,13 @@ const c11b_ops *c11b_z15_ops(c11b_z15 *d)
     return d ? &d->ops : NULL;
 }
 
+static void g11b_close(c11b_z15 *d);
+
 void c11b_z15_close(c11b_z15 *d)
 {
     if (d) {
+        if (d->g11b)
+            g11b_close(d);
         z15_cmdq_destroy(d->queue);
         for (unsigned i = 0; i < d->cache_count; ++i)
             z15_cmdq_destroy(d->plans[i].plan);
@@ -1530,6 +1550,10 @@ void c11b_z15_close(c11b_z15 *d)
                         d->cache_count, Z15_POOL_SIZE - C18_QUEUE_GUARD - d->cache_floor,
                         d->repack_count);
         }
+        if (d->g11b)
+            fprintf(stderr, "C20_G11B program_upload_B=%" PRIu64 " steady_program_upload_B=%" PRIu64
+                    " norm=%" PRIu64 " softmax=%" PRIu64 " top=%" PRIu64 "\n",
+                    d->g11b_startup_bytes, d->g11b_program_bytes - d->g11b_startup_bytes, d->g11b_norm_jobs, d->g11b_softmax_jobs, d->g11b_top_jobs);
         free(d->expanded);
         free(d);
     }
@@ -1582,6 +1606,8 @@ static int residual_q16(void *ctx, int32_t *hidden, const int32_t *delta)
            download(d, A, ddr + VECTOR_OUTPUT, hidden, bytes);
 }
 
+#include "c20_qwen_g11b.inc"
+
 int c12_z15_attach(qwen_reference *m, c11b_z15 *d, uint32_t layers)
 {
     if (!d || (c14_qwen_block16(m) && (d->target != VALENCE_P17 || c14_qwen_block16(m) < 2)))
@@ -1629,6 +1655,23 @@ int c12_z15_attach(qwen_reference *m, c11b_z15 *d, uint32_t layers)
             fputs("TMA replay requires supported S3-H2, idle TMA and a clean error register.\n", stderr);
             return -1;
         }
+    }
+    const int offload = g11b_select(d);
+    if (offload < 0)
+        return -1;
+    if (offload) {
+        const int guarded = z15_session_guard(&d->g11b_guard, d->hal);
+        if (guarded < 0)
+            return -1;
+        if (guarded)
+            d->hal = &d->g11b_guard;
+        d->g11b = 1;
+        if (g11b_prepare(d))
+            return -1;
+        ops.g11b_norm = g11b_norm;
+        ops.g11b_softmax = g11b_softmax;
+        ops.g11b_top = g11b_top;
+        ops.project_block16_reduce = NULL;
     }
     return c12_qwen_set_device(m, &ops, layers);
 }

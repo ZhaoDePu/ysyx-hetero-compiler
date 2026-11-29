@@ -193,7 +193,10 @@ static int turn(session *chat, const char *prompt, const options *o, FILE *csv)
     const int profile = o->trace_steps && c18c_profile_enabled();
     unsigned generated = 0;
     for (; generated < limit; ++generated) {
-        const unsigned id = best(logits, generated < o->min_steps);
+        unsigned id;
+        const int suppress_stop = generated < o->min_steps;
+        if (!c20_qwen_select(chat->model, suppress_stop, &id))
+            id = best(logits, suppress_stop);
         if (id == IM_END || id == END_OF_TEXT)
             break;
         size_t bytes = 0;
@@ -600,7 +603,7 @@ int main(int argc, char **argv)
 #else
         "ysyx_qwen_chat --weights FILE --tokenizer FILE [--backend sim] "
 #endif
-        "[--mode chat|bench] [--prompt TEXT] [--max-new-tokens N] [--min-new-tokens N] [--trace-steps on|off] [--csv FILE] [--dump-logits FILE]\n"
+        "[--mode chat|bench] [--prompt TEXT] [--max-new-tokens N] [--min-new-tokens N] [--gpu-offload auto|on|off] [--trace-steps on|off] [--csv FILE] [--dump-logits FILE]\n"
         "--tokenizer FILE --encode TEXT|--encode-chat PROMPT\n";
     options o;
     if (argc == 2 && !strcmp(argv[1], "--help")) {
