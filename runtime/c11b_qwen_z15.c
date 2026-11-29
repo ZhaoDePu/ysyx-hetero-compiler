@@ -38,7 +38,7 @@ typedef struct {
 } valence_cmd_batch_t;
 
 enum {
-    C18_CACHE_ENTRIES = QWEN_LAYERS * 5 + 10,
+    C18_CACHE_ENTRIES = QWEN_LAYERS * 7 + 10,
     C18_REPACK_SLOTS = QWEN_LAYERS * 4,
     C18_QUEUE_GUARD = 512 * 1024,
     C18_TRANSIENT_RESERVE = CMDQ_LIMIT * 8
@@ -79,6 +79,8 @@ struct c11b_z15 {
     uint8_t *repack_buffer;
     uint32_t queue_base;
     unsigned capabilities;
+    unsigned p21a_meta_count, p21a_meta_used;
+    struct { unsigned weights, offset; } p21a_meta[2 * QWEN_LAYERS];
     z15_cmdq_plan *queue;
     z15_cmdq_stats queued;
     uint32_t config_values[P17_WEIGHT_CONFIG / 4 + 1];
@@ -175,7 +177,7 @@ static int cached_start(c11b_z15 *d, const static_key *key)
         d->dma_moves += entry->dma_moves;
         return 1;
     }
-    if (d->cache_count < C18_CACHE_ENTRIES) {
+    if (d->cache_count < (d->p21a ? C18_CACHE_ENTRIES : QWEN_LAYERS * 5 + 10)) {
         memset(d->config_known, 0, sizeof(d->config_known));
         d->plans[d->cache_count].key = *key;
         d->record_dma_bytes = d->dma_bytes;
@@ -1611,6 +1613,7 @@ static int residual_q16(void *ctx, int32_t *hidden, const int32_t *delta)
 
 #include "c20_qwen_g11b.inc"
 #include "c21_p21a_z15.inc"
+#include "c21b_p21a_pipeline.inc"
 
 int c12_z15_attach(qwen_reference *m, c11b_z15 *d, uint32_t layers)
 {
@@ -1665,7 +1668,11 @@ int c12_z15_attach(qwen_reference *m, c11b_z15 *d, uint32_t layers)
         return -1;
     if (epilogue) {
         d->p21a = 1;
-        ops.epilogue = p21a_project;
+        const char *pipeline = getenv("YSYX_P21A_PIPELINE");
+        const int fast = d->cmdq && (!pipeline || strcmp(pipeline, "0")) && !getenv("YSYX_P21A_SERIAL");
+        ops.epilogue = fast ? p21b_project : p21a_project_serial;
+        if (fast)
+            ops.epilogue_pair = p21b_pair;
         ops.project_parallel = NULL;
         ops.project_rows = NULL;
     }

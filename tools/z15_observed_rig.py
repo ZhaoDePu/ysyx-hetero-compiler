@@ -26,6 +26,7 @@ def observe(source, gpu_step=2, gpu_divisor=3, *, p17=False, p19a=False, p20a=Fa
     uint64_t c3_read_bytes=0,c3_write_bytes=0;
     uint64_t c4_occupancy[8]={};
     uint64_t c4_tc_busy=0,c4_vc_busy=0;
+    uint64_t c21b_transfer_overlap=0;
     unsigned last_tensor_action=0;
     uint64_t c4_read_overlap_beats=0,c4_write_overlap_beats=0;""")
     old_step, old_divisor = (3, 4) if p17 else (2, 3)
@@ -105,6 +106,15 @@ def observe(source, gpu_step=2, gpu_divisor=3, *, p17=False, p19a=False, p20a=Fa
                             """            const bool tma=r->z15_bd_axi_shell__DOT__implementation__DOT__tma_operation_busy &&
                 (r->z15_bd_axi_shell__DOT__implementation__DOT__tma__DOT__state==4 ||
                  r->z15_bd_axi_shell__DOT__implementation__DOT__tma_hp1__DOT__state==4);""")
+        # Track the wrapper's command classification, including internal
+        # CMDQ writes that never cross the test harness's AXI-Lite write helper.
+        result = substitute(result, "            c4_tc_busy+=npu && last_tensor_action==8;",
+                            """            const unsigned pending_npu=r->z15_bd_axi_shell__DOT__implementation__DOT__npu_pending;
+            if (pending_npu)
+                last_tensor_action=pending_npu==1 ? 8 : pending_npu==2 ? 32 : 64;
+            c4_tc_busy+=npu && last_tensor_action==8;""")
+        result = substitute(result, "            c2_dma+=dma || tma;",
+                            "            c2_dma+=dma || tma;\n            c21b_transfer_overlap+=npu && (dma || tma);")
         result = substitute(result, "        dut.s_axi_awaddr=address;",
                             "        dualhp_writes+=address==0x1b0;\n        dut.s_axi_awaddr=address;")
         result = substitute(result, "if(sample.b) {dut.s_axi_bready=0; return sample.bresp;}",

@@ -1023,13 +1023,18 @@ static int block16_wide(qwen_reference *m, const matrix *const *mat, const activ
 
 #include "c21_qwen_p21a.inc"
 
+static c21_projection epilogue_job(const matrix *mat, const activation *input)
+{
+    return (c21_projection){mat->packed, mat->fine, mat->scale, mat->bias,
+        mat->equalizer, mat->permutation, input->a8, input->groups,
+        mat->inputs, mat->outputs, mat->bits};
+}
+
 static int project_q16(qwen_reference *m, const matrix *mat, const activation *input,
                        int32_t *output, unsigned layer)
 {
     if (m->c12_device.epilogue && (m->c12_hardware_layers & (UINT32_C(1) << layer))) {
-        const c21_projection task = {mat->packed, mat->fine, mat->scale, mat->bias,
-            mat->equalizer, mat->permutation, input->a8, input->groups,
-            mat->inputs, mat->outputs, mat->bits};
+        const c21_projection task = epilogue_job(mat, input);
         return m->c12_device.epilogue(m->c12_device.ctx, &task, output);
     }
     if (m->p21a_enabled) {
@@ -1099,6 +1104,11 @@ static int project_parallel(qwen_reference *m, const activation *input, unsigned
 
 static int project_gate_up(qwen_reference *m, const block *b, const activation *input, unsigned layer)
 {
+    if (m->c12_device.epilogue_pair && b->gate.permutation && b->up.permutation &&
+        (m->c12_hardware_layers & (UINT32_C(1) << layer))) {
+        const c21_projection jobs[] = {epilogue_job(&b->gate, input), epilogue_job(&b->up, input)};
+        return m->c12_device.epilogue_pair(m->c12_device.ctx, jobs, m->gate, m->up);
+    }
     if (!(m->c12_hardware_layers & (UINT32_C(1) << layer)) || !m->c12_device.project_parallel)
         return project_q16(m, &b->gate, input, m->gate, layer) ||
                project_q16(m, &b->up, input, m->up, layer);

@@ -9,6 +9,7 @@
 #include <string.h>
 
 uint64_t ysyx_verilator_tma_tensor(const ysyx_hal_t *hal);
+void ysyx_verilator_p21b_counters(const ysyx_hal_t *, uint64_t [8]);
 
 static unsigned greedy(const int32_t *scores)
 {
@@ -35,6 +36,8 @@ static int replay_step(qwen_reference *gold, qwen_reference *sim, c11b_z15 *dev,
     const z15_cmdq_stats queue_before = c11b_z15_queue_stats(dev);
     const uint64_t before_tma = ysyx_verilator_tma_tensor(hal);
     const uint64_t before_vpu = c11b_z15_vpu_ticks(dev);
+    uint64_t start[8], end[8];
+    ysyx_verilator_p21b_counters(hal, start);
     const int32_t *want = qwen_reference_step(gold, id);
     const int32_t *got = qwen_reference_step(sim, id);
     if (!want || !got || c11b_z15_stats(dev, &after))
@@ -94,6 +97,13 @@ static int replay_step(qwen_reference *gold, qwen_reference *sim, c11b_z15 *dev,
     printf("C21_D2H layer=%u pos=%u", layer, pos);
     for (unsigned k = 0; k < VALENCE_READ_KINDS; ++k)
         printf(" %s=%" PRIu64, kinds[k], after_submit.read_bytes[k] - before_submit.read_bytes[k]);
+    putchar('\n');
+    ysyx_verilator_p21b_counters(hal, end);
+    printf("C21B_HW layer=%u pos=%u", layer, pos);
+    static const char *const counters[] = {"tc", "vc", "overlap", "bus_bytes", "hp1_bytes",
+                                           "hp_read_concurrent", "hp_write_concurrent", "slverr"};
+    for (unsigned k = 0; k < 8; ++k)
+        printf(" %s=%" PRIu64, counters[k], end[k] - start[k]);
     putchar('\n');
     return fflush(stdout);
 }

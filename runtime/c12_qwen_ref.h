@@ -36,6 +36,7 @@ int c21_qwen_compatible(const qwen_reference *);
 
 typedef struct {
     int (*epilogue)(void *, const c21_projection *, int32_t *);
+    int (*epilogue_pair)(void *, const c21_projection *, int32_t *, int32_t *);
     void *ctx;
     unsigned head_panel;
     int (*project)(void *, const uint8_t *, unsigned, unsigned, unsigned, unsigned,

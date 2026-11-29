@@ -11,7 +11,7 @@ static int p21a_gather(c11b_z15 *d, unsigned ddr, unsigned sram, unsigned bytes,
 }
 
 /* Phase 21A VC operation 14, using the hardware's group-major dot rows. */
-static int p21a_project(void *opaque, const c21_projection *p, int32_t *out)
+static int p21a_project_serial(void *opaque, const c21_projection *p, int32_t *out)
 {
     c11b_z15 *d = opaque;
     enum { A = 0, W = 0x2000, DOT = 0x10000, SCALE = 0x24000,

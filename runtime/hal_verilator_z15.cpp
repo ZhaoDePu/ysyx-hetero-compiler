@@ -126,3 +126,21 @@ extern "C" uint64_t ysyx_verilator_tma_tensor(const ysyx_hal_t *hal)
 {
     return static_cast<const Rig *>(z15_dualhp_raw(hal)->ctx)->c18_tma_tensor;
 }
+
+extern "C" void ysyx_verilator_p21b_counters(const ysyx_hal_t *hal, uint64_t values[8])
+{
+    const auto *rig = static_cast<const Rig *>(z15_dualhp_raw(hal)->ctx);
+    values[0] = rig->c4_tc_busy;
+    values[1] = rig->c4_vc_busy;
+    values[2] = rig->c21b_transfer_overlap;
+#ifdef YSYX_OBSERVE_DUAL_HP
+    values[3] = rig->ddr_read_bytes + rig->ddr_write_bytes;
+    values[4] = rig->hp1_read_bytes + rig->hp1_write_bytes;
+    values[5] = rig->read_overlap;
+    values[6] = rig->write_overlap;
+    values[7] = rig->lite_slverr;
+#else
+    for (unsigned i = 3; i < 8; ++i)
+        values[i] = 0;
+#endif
+}
