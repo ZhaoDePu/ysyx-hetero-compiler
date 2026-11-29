@@ -10,6 +10,9 @@
 #define Z15_CAP_P19A 96u
 #define Z15_CAP_DUAL_HP1 (1u << 7)
 #define Z15_CAP_GPU_G11B_WARPCORE (1u << 8)
+#define Z15_CAP_P21A_EPILOGUE (1u << 9)
+enum { Z15_GS_DOT_STRIDE = 0x200, Z15_GS_WEIGHT_STRIDE = 0x204,
+       Z15_GS_POST_BASE = 0x208, Z15_GS_WINDOW = 0x20c };
 enum {
     Z15_TMA_DDR = 0x180, Z15_TMA_SRAM = 0x184, Z15_TMA_BYTES = 0x188, Z15_TMA_ROWS = 0x18c,
     Z15_TMA_DDR_STRIDE = 0x190, Z15_TMA_SRAM_STRIDE = 0x194, Z15_TMA_CTRL = 0x198,
@@ -39,7 +42,9 @@ typedef struct {
 
 int z15_cmdq_validate(uint64_t word);
 int z15_cmdq_p19(const ysyx_hal_t *hal);
+void z15_cmdq_allow_p21a(z15_cmdq_plan *plan);
 void z15_cmdq_allow_p19(z15_cmdq_plan *plan);
+int z15_cmdq_select_caps(const ysyx_hal_t *hal, unsigned *result);
 int z15_cmdq_select(const ysyx_hal_t *hal);
 int z15_cmdq_idle(const ysyx_hal_t *hal);
 z15_cmdq_plan *z15_cmdq_create(void);

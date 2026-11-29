@@ -69,7 +69,7 @@ struct c11b_z15 {
     const uint8_t *resident_image;
     size_t resident_bytes;
     valence_submission_stats submissions;
-    int cmdq, p19, c19_coalesced, g11b, g11b_a8_pending, a8_local, c17_head, queue_pending, c18_static, recording, compact_readback;
+    int cmdq, p19, c19_coalesced, p21a, g11b, g11b_a8_pending, a8_local, c17_head, queue_pending, c18_static, recording, compact_readback;
     uint32_t cache_floor;
     unsigned cache_count, repack_count, repacked[C18_REPACK_SLOTS];
     static_entry plans[C18_CACHE_ENTRIES];
@@ -78,6 +78,7 @@ struct c11b_z15 {
     uint32_t record_dma_moves;
     uint8_t *repack_buffer;
     uint32_t queue_base;
+    unsigned capabilities;
     z15_cmdq_plan *queue;
     z15_cmdq_stats queued;
     uint32_t config_values[P17_WEIGHT_CONFIG / 4 + 1];
@@ -88,8 +89,10 @@ static int queue_add(c11b_z15 *d, z15_cmdq_op op, uint32_t reg, uint32_t value)
 {
     if (!d->queue) {
         d->queue = z15_cmdq_create();
-        if (d->queue && (d->p19 || d->g11b))
+        if (d->queue && (d->p19 || d->g11b || d->p21a))
             z15_cmdq_allow_p19(d->queue);
+        if (d->queue && d->p21a)
+            z15_cmdq_allow_p21a(d->queue);
     }
     if (!d->queue || z15_cmdq_add(d->queue, op, reg, value)) {
         d->failed = 1;
@@ -105,7 +108,7 @@ static int run_queue(c11b_z15 *d, z15_cmdq_plan *plan)
     const uint64_t begin = c18c_stamp(d->profile_enabled);
     int rc = z15_cmdq_run(plan, d->hal, &stats);
     c18c_add(&d->submissions.cmdq_ns, begin);
-    if (!rc && (d->p19 || d->g11b)) {
+    if (!rc && (d->p19 || d->g11b || d->p21a)) {
         uint32_t code = 0;
         rc = d->hal->mmio_read32(d->hal->ctx, Z15_TMA_ERR, &code) || code;
         ++stats.reads;
@@ -1480,7 +1483,7 @@ static c11b_z15 *open_device(const ysyx_hal_t *hal, const uint8_t *image, size_t
         c11b_z15_close(d);
         return NULL;
     }
-    const int mode = probe ? z15_cmdq_select(hal) : 0;
+    const int mode = probe ? z15_cmdq_select_caps(hal, &d->capabilities) : 0;
     d->queue_base = d->ring + ring_bytes;
     d->cache_floor = Z15_POOL_SIZE;
     if (mode < 0 || (mode && (d->queue_base > Z15_POOL_SIZE - 32u || !z15_cmdq_idle(hal)))) {
@@ -1607,6 +1610,7 @@ static int residual_q16(void *ctx, int32_t *hidden, const int32_t *delta)
 }
 
 #include "c20_qwen_g11b.inc"
+#include "c21_p21a_z15.inc"
 
 int c12_z15_attach(qwen_reference *m, c11b_z15 *d, uint32_t layers)
 {
@@ -1656,8 +1660,17 @@ int c12_z15_attach(qwen_reference *m, c11b_z15 *d, uint32_t layers)
             return -1;
         }
     }
+    const int epilogue = p21a_select(d, m);
+    if (epilogue < 0)
+        return -1;
+    if (epilogue) {
+        d->p21a = 1;
+        ops.epilogue = p21a_project;
+        ops.project_parallel = NULL;
+        ops.project_rows = NULL;
+    }
     const int offload = g11b_select(d);
-    if (offload < 0)
+    if (offload < 0 || (offload && epilogue))
         return -1;
     if (offload) {
         const int guarded = z15_session_guard(&d->g11b_guard, d->hal);

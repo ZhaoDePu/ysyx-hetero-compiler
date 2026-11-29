@@ -86,7 +86,7 @@ $(OUT)/c11b_rope_words.h: ../tools/c11b_emit_rope.py ../hetero_compiler/c11_qwen
 	cd .. && python3 -B -m tools.c11b_emit_rope > "$@.tmp"
 	mv -f -- "$@.tmp" "$@"
 
-$(OUT)/c11b_qwen_z15.o: c11b_qwen_z15.c c20_qwen_g11b.inc gpu/c20_g11b_layout.h gpu/c20_g11b_words.h c11b_qwen_z15_cmdq.h z15_cmdq.h c11b_qwen_ops.h c12_qwen_ref.h $(OUT)/c11b_rope_words.h
+$(OUT)/c11b_qwen_z15.o: c11b_qwen_z15.c c20_qwen_g11b.inc c21_p21a_z15.inc gpu/c20_g11b_layout.h gpu/c20_g11b_words.h c11b_qwen_z15_cmdq.h z15_cmdq.h c11b_qwen_ops.h c12_qwen_ref.h $(OUT)/c11b_rope_words.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) -I"$(OUT)" -c "$<" -o "$@"
 
 $(OUT)/c11b_qwen_ref.o: c11_qwen_ref.c c11_qwen_ref.h c12_qwen_ref.h c12_qwen_cache.h c21_qwen_p21a.inc p21a_epilogue.h c11b_reference.inc c11b_qwen_ops.h | $(OUT)

@@ -90,6 +90,11 @@ static int replay_step(qwen_reference *gold, qwen_reference *sim, c11b_z15 *dev,
         read_bytes += after_submit.read_bytes[k] - before_submit.read_bytes[k];
     printf("C20_PS_IO layer=%u pos=%u h2d=%" PRIu64 " d2h=%" PRIu64 "\n",
            layer, pos, after_submit.host_write_bytes - before_submit.host_write_bytes, read_bytes);
+    static const char *const kinds[] = {"qkv", "o", "gate_up", "down", "head", "other"};
+    printf("C21_D2H layer=%u pos=%u", layer, pos);
+    for (unsigned k = 0; k < VALENCE_READ_KINDS; ++k)
+        printf(" %s=%" PRIu64, kinds[k], after_submit.read_bytes[k] - before_submit.read_bytes[k]);
+    putchar('\n');
     return fflush(stdout);
 }
 

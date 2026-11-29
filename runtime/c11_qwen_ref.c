@@ -1026,6 +1026,12 @@ static int block16_wide(qwen_reference *m, const matrix *const *mat, const activ
 static int project_q16(qwen_reference *m, const matrix *mat, const activation *input,
                        int32_t *output, unsigned layer)
 {
+    if (m->c12_device.epilogue && (m->c12_hardware_layers & (UINT32_C(1) << layer))) {
+        const c21_projection task = {mat->packed, mat->fine, mat->scale, mat->bias,
+            mat->equalizer, mat->permutation, input->a8, input->groups,
+            mat->inputs, mat->outputs, mat->bits};
+        return m->c12_device.epilogue(m->c12_device.ctx, &task, output);
+    }
     if (m->p21a_enabled) {
         p21a_projection(m, mat, input, output, layer);
         return 0;

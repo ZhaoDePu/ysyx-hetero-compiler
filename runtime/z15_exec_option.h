@@ -7,7 +7,7 @@
 
 static inline int z15_exec_option(int *argc, char **argv)
 {
-    const char *mode = NULL, *dual_hp = NULL, *gpu_offload = NULL;
+    const char *mode = NULL, *dual_hp = NULL, *gpu_offload = NULL, *epilogue = NULL;
     int out = 1;
     for (int i = 1; i < *argc; ++i) {
         const char *arg = argv[i];
@@ -18,6 +18,17 @@ static inline int z15_exec_option(int *argc, char **argv)
         }
         if (!strcmp(arg, "--exec-stats")) {
             if (setenv("YSYX_CMDQ_STATS", "1", 1))
+                return -1;
+            continue;
+        }
+        if (!strcmp(arg, "--p21a-epilogue") || !strncmp(arg, "--p21a-epilogue=", 16)) {
+            if (arg[15] == '=')
+                epilogue = arg + 16;
+            else if (++i < *argc)
+                epilogue = argv[i];
+            else
+                return -1;
+            if (strcmp(epilogue, "auto") && strcmp(epilogue, "on") && strcmp(epilogue, "off"))
                 return -1;
             continue;
         }
@@ -61,7 +72,8 @@ static inline int z15_exec_option(int *argc, char **argv)
     }
     if ((mode && setenv("YSYX_EXEC_MODE", mode, 1)) ||
         (dual_hp && setenv("YSYX_DUAL_HP", dual_hp, 1)) ||
-        (gpu_offload && setenv("YSYX_GPU_OFFLOAD", gpu_offload, 1)))
+        (gpu_offload && setenv("YSYX_GPU_OFFLOAD", gpu_offload, 1)) ||
+        (epilogue && setenv("YSYX_P21A_EPILOGUE", epilogue, 1)))
         return -1;
     argv[out] = NULL;
     *argc = out;

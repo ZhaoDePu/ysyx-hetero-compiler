@@ -2,6 +2,11 @@
  * Only the resulting transfer records leave the modeled PL boundary. */
 #include "p21a_epilogue.h"
 
+int c21_qwen_compatible(const qwen_reference *m)
+{
+    return m && m->block16 == 4 && m->kv_bits == 8 && m->grouped_a8 && m->group == P21A_GROUP;
+}
+
 int c21_qwen_enable(qwen_reference *m, int export_logits)
 {
     if (!m || m->position || m->c12_hardware_layers || m->block16 != 4 ||

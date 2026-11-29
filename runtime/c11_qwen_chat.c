@@ -623,7 +623,7 @@ int main(int argc, char **argv)
 #else
         "ysyx_qwen_chat --weights FILE --tokenizer FILE [--backend sim] "
 #endif
-        "[--mode chat|bench] [--prompt TEXT] [--max-new-tokens N] [--min-new-tokens N] [--gpu-offload auto|on|off] [--trace-steps on|off] [--csv FILE] [--dump-logits FILE]\n"
+        "[--mode chat|bench] [--prompt TEXT] [--max-new-tokens N] [--min-new-tokens N] [--gpu-offload auto|on|off] [--p21a-epilogue auto|on|off] [--trace-steps on|off] [--csv FILE] [--dump-logits FILE]\n"
         "--tokenizer FILE --encode TEXT|--encode-chat PROMPT\n";
     options o;
     if (argc == 2 && !strcmp(argv[1], "--help")) {

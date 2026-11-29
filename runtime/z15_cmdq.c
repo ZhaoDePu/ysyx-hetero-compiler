@@ -22,7 +22,7 @@ struct z15_cmdq_plan {
     const uint8_t *image, *loaded_image;
     size_t image_bytes, loaded_bytes, first;
     uint32_t ddr_end;
-    int placed, uploaded, p19;
+    int placed, uploaded, p19, p21a;
 };
 
 static int writable(uint32_t reg, uint32_t value)
@@ -75,12 +75,14 @@ static unsigned tma_required(const char *mode)
     return 0;
 }
 
-int z15_cmdq_select(const ysyx_hal_t *hal)
+int z15_cmdq_select_caps(const ysyx_hal_t *hal, unsigned *result)
 {
     const char *mode = getenv("YSYX_EXEC_MODE");
     if (mode && !strcmp(mode, "mmio"))
         return 0;
     const unsigned cap = hardware_capabilities(hal);
+    if (result)
+        *result = cap;
     const unsigned required = tma_required(mode);
     if (required)
         return (cap & required) == required ? 1 : -1;
@@ -90,6 +92,11 @@ int z15_cmdq_select(const ysyx_hal_t *hal)
     }
     const int forced = mode && (!strcmp(mode, "cmdq") || !strcmp(mode, "p18b"));
     return cap & Z15_CAP_CMDQ ? 1 : forced ? -1 : 0;
+}
+
+int z15_cmdq_select(const ysyx_hal_t *hal)
+{
+    return z15_cmdq_select_caps(hal, NULL);
 }
 
 int z15_cmdq_p19(const ysyx_hal_t *hal)
@@ -103,6 +110,11 @@ int z15_cmdq_p19(const ysyx_hal_t *hal)
 void z15_cmdq_allow_p19(z15_cmdq_plan *plan)
 {
     plan->p19 = 1;
+}
+
+void z15_cmdq_allow_p21a(z15_cmdq_plan *plan)
+{
+    plan->p21a = 1;
 }
 
 static int p19_word(z15_cmdq_op op, unsigned reg, unsigned value)
@@ -133,7 +145,7 @@ void z15_cmdq_reset(z15_cmdq_plan *plan)
 {
     const z15_cmdq_plan storage = {
         .bytes = plan->bytes, .capacity = plan->capacity,
-        .batches = plan->batches, .batch_capacity = plan->batch_capacity, .p19 = plan->p19
+        .batches = plan->batches, .batch_capacity = plan->batch_capacity, .p19 = plan->p19, .p21a = plan->p21a
     };
     *plan = storage;
 }
@@ -193,7 +205,8 @@ int z15_cmdq_add(z15_cmdq_plan *plan, z15_cmdq_op op, uint32_t reg, uint32_t val
     if (plan->placed || reg > UINT16_MAX || (unsigned)op >= CMDQ_END)
         return -1;
     const uint64_t word = (uint64_t)op << 60 | (uint64_t)reg << 32 | value;
-    if ((z15_cmdq_validate(word) && !(plan->p19 && p19_word(op, reg, value))) ||
+    if ((z15_cmdq_validate(word) && !(plan->p19 && p19_word(op, reg, value)) &&
+         !(plan->p21a && op == CMDQ_WRITE && !(reg & 3u) && reg >= Z15_GS_DOT_STRIDE && reg <= Z15_GS_WINDOW)) ||
         (plan->count - plan->first == CMDQ_LIMIT - 2u && seal(plan)))
         return -1;
     return append(plan, word);

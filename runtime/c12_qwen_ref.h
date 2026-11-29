@@ -26,6 +26,16 @@ typedef struct {
 enum { C16_HEAD_PANEL = 16384, C16_PREFILL_ROWS = 16, C16_GROUPED_COLS = 496 };
 
 typedef struct {
+    const uint8_t *weights, *fine, *scale, *bias, *eq, *perm;
+    const int8_t *a8;
+    const int32_t *as;
+    unsigned k, n, bits;
+} c21_projection;
+
+int c21_qwen_compatible(const qwen_reference *);
+
+typedef struct {
+    int (*epilogue)(void *, const c21_projection *, int32_t *);
     void *ctx;
     unsigned head_panel;
     int (*project)(void *, const uint8_t *, unsigned, unsigned, unsigned, unsigned,
