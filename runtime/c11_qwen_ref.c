@@ -43,6 +43,8 @@ struct qwen_reference {
     int32_t *g11b_score_buffer;
     unsigned g11b_picks[2];
     int g11b_picks_valid;
+    int p21a_enabled, p21a_export_logits;
+    c21_qwen_io p21a_io;
     c12_qwen_capture *c12_capture, *prefill_trace;
     unsigned trace_start, trace_count;
     unsigned c12_layer;
@@ -1019,9 +1021,15 @@ static int block16_wide(qwen_reference *m, const matrix *const *mat, const activ
     return 0;
 }
 
+#include "c21_qwen_p21a.inc"
+
 static int project_q16(qwen_reference *m, const matrix *mat, const activation *input,
                        int32_t *output, unsigned layer)
 {
+    if (m->p21a_enabled) {
+        p21a_projection(m, mat, input, output, layer);
+        return 0;
+    }
     if (mat->permutation && m->c12_device.project_block16_wide &&
         (m->c12_hardware_layers & (UINT32_C(1) << layer)))
         return block16_wide(m, &mat, input, &output, 1, 1, input->a8);

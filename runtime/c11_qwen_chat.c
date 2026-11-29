@@ -191,6 +191,7 @@ static int turn(session *chat, const char *prompt, const options *o, FILE *csv)
 
     const double begin = seconds();
     const int profile = o->trace_steps && c18c_profile_enabled();
+    const int epilogue_trace = o->trace_steps && !strcmp(o->backend, "p21a-reference");
     unsigned generated = 0;
     for (; generated < limit; ++generated) {
         unsigned id;
@@ -213,6 +214,8 @@ static int turn(session *chat, const char *prompt, const options *o, FILE *csv)
         if (o->trace_steps && chat->device && c11b_z15_stats(chat->device, &token_before))
             return -1;
 #endif
+        const c21_qwen_io epilogue_before = epilogue_trace ? c21_qwen_transfers(chat->model) :
+                                                                (c21_qwen_io){0};
         if (generated + 1 == limit) {
             if (advance(chat, id))
                 return -1;
@@ -296,6 +299,14 @@ static int turn(session *chat, const char *prompt, const options *o, FILE *csv)
                         (io.cmdq_ns - submit_before.cmdq_ns) / 1e6);
 #endif
             }
+            if (epilogue_trace) {
+                const c21_qwen_io epilogue = c21_qwen_transfers(chat->model);
+                fprintf(stderr, " p21a_partial_bytes=%" PRIu64 " p21a_d2h_bytes=%" PRIu64
+                        " p21a_debug_d2h_bytes=%" PRIu64,
+                        epilogue.partial_bytes - epilogue_before.partial_bytes,
+                        epilogue.host_bytes - epilogue_before.host_bytes,
+                        epilogue.diagnostic_bytes - epilogue_before.diagnostic_bytes);
+            }
             fputc('\n', stderr);
         }
     }
@@ -309,7 +320,7 @@ static int turn(session *chat, const char *prompt, const options *o, FILE *csv)
     ++chat->records;
     const char *backend = "software_reference";
 #ifdef YSYX_C11B_NATIVE
-    if (chat->device)
+    if (chat->device || !strcmp(o->backend, "p21a-reference"))
         backend = o->backend;
 #endif
     fprintf(stderr, "prefill %.3f ms, decode %.3f tok/s (%u tokens, %s)\n",
@@ -417,7 +428,9 @@ static int parse(options *o, int argc, char **argv)
            (o->prompt && (encode || strcmp(o->mode, "chat"))) ||
 #ifdef YSYX_C11B_NATIVE
            (strcmp(o->backend, "cpu") && strcmp(o->backend, "z15") &&
-            strcmp(o->backend, "cmdq-reference")) ||
+            strcmp(o->backend, "cmdq-reference") && strcmp(o->backend, "p21a-reference")) ||
+           (!strcmp(o->backend, "p21a-reference") &&
+            (o->target != VALENCE_P17 || encode || !strcmp(o->mode, "verify"))) ||
            (!strcmp(o->backend, "cmdq-reference") && (o->target != VALENCE_P17 || encode)) ||
            (encode && !strcmp(o->backend, "z15")) ||
            (o->auto_target && (strcmp(o->backend, "z15") || o->mmio_profile_given)) ||
@@ -523,11 +536,12 @@ static int native_start(session *chat, const options *o)
     const char *weights = o->weights;
     const char *why = NULL;
     const int cpu = !strcmp(o->backend, "cpu");
+    const int p21a = !strcmp(o->backend, "p21a-reference");
     if (!strcmp(o->backend, "cmdq-reference")) {
         const char *mode = getenv("YSYX_EXEC_MODE");
         if ((mode && !strcmp(mode, "mmio")) || ysyx_hal_reference_cmdq_open(&chat->hal, &why))
             return -1;
-    } else if (!cpu) {
+    } else if (!cpu && !p21a) {
         FILE *state = fopen("/sys/class/fpga_manager/fpga0/state", "r");
         char line[32];
         const int operating = state && fgets(line, sizeof(line), state) &&
@@ -562,6 +576,12 @@ static int native_start(session *chat, const options *o)
     const int mixed = c12_qwen_mixed(chat->model);
     if (o->kv_bits && c12_qwen_cache_bits(chat->model, o->kv_bits))
         return -1;
+    if (p21a) {
+        if (!c21_qwen_enable(chat->model, !!o->logits_path))
+            return 0;
+        fputs("P21A reference requires S3-H2 G64 weights with the KV8 cache.\n", stderr);
+        return -1;
+    }
     if (cpu)
         return mixed ? 0 : qwen_reference_native(chat->model, NULL);
     if (!mixed && !strcmp(o->backend, "cmdq-reference"))
@@ -597,7 +617,7 @@ int main(int argc, char **argv)
         return 2;
     static const char help[] =
 #ifdef YSYX_C11B_NATIVE
-         "z15_qwen25_chat --weights FILE --tokenizer FILE [--backend cpu|z15|cmdq-reference] "
+         "z15_qwen25_chat --weights FILE --tokenizer FILE [--backend cpu|z15|cmdq-reference|p21a-reference] "
         "[--kv-bits 4|8 (C12 default: 8)] [--target step2|p17|auto] [--fallback-weights FILE] [--exec-mode auto|p18b|p19a|p20a-tma|p20a-coalesced|cmdq|mmio] [--dual-hp off|auto|on|stripe4k] [--exec-stats] [--mmio-profile v1|turbo] [--mode verify --token-id ID --golden FILE]\n"
         "Chat and bench options: "
 #else

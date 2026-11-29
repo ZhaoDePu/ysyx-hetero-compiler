@@ -1,5 +1,7 @@
 # Phase 20B 的 Qwen G11B 执行路径
 
+C20B 起只有显式 --gpu-offload on 会启用该实验路径。默认 auto 保留 C19 调度。
+
 读取 `EXT_VER` 与 `CAP_FLAGS`。S3-H2 静态 CMDQ 会话需要 G11B、CMDQ 和 TMA 能力。原运行时执行接口与布局兼容，内核组在初始化时按 32 位字一次写入 SC 指令窗。运行时统计初始化和稳态的实际程序窗写入字节。
 
 RMSNorm 的第一段在一个物理 8-lane 核上用 G11B 规约得到精确 Q32 平方和，在 SC 上计算 RMS。SFU 的 rsqrt 产生平方根种子，整数校正维持 Q16 黄金舍入。第二段启动 16 lane，每个有效 lane 独占一个 G64 量化组，产生精确 Q16、组尺度和 A8 packed words。这样规避 G11B 跨两个物理核的有限 rendezvous 可能提交半 Warp 规约的情况。A8 保留在第一半区供 TC 使用，DDR 工作区副本供应第二半区。维持原有双半区调度和 511.5 MiB DDR 上限。

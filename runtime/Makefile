@@ -72,7 +72,7 @@ $(OUT)/z15_c10_benchmark: $(addprefix $(OUT)/,c10_benchmark.o ysyx_rt.o z15_cmdq
 c11-qwen: $(OUT)/ysyx_qwen_chat
 
 $(OUT)/c11_qwen_ref.o $(OUT)/c11_qwen_chat.o: c11_qwen_ref.h
-$(OUT)/c11_qwen_ref.o: c12_qwen_ref.h c12_qwen_cache.h
+$(OUT)/c11_qwen_ref.o: c12_qwen_ref.h c12_qwen_cache.h c21_qwen_p21a.inc p21a_epilogue.h
 $(OUT)/c11_qwen_bpe.o $(OUT)/c11_qwen_chat.o: c11_qwen_bpe.h
 $(OUT)/c11_qwen_chat.o: z15_exec_option.h
 
@@ -89,7 +89,7 @@ $(OUT)/c11b_rope_words.h: ../tools/c11b_emit_rope.py ../hetero_compiler/c11_qwen
 $(OUT)/c11b_qwen_z15.o: c11b_qwen_z15.c c20_qwen_g11b.inc gpu/c20_g11b_layout.h gpu/c20_g11b_words.h c11b_qwen_z15_cmdq.h z15_cmdq.h c11b_qwen_ops.h c12_qwen_ref.h $(OUT)/c11b_rope_words.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) -I"$(OUT)" -c "$<" -o "$@"
 
-$(OUT)/c11b_qwen_ref.o: c11_qwen_ref.c c11_qwen_ref.h c12_qwen_ref.h c12_qwen_cache.h c11b_reference.inc c11b_qwen_ops.h | $(OUT)
+$(OUT)/c11b_qwen_ref.o: c11_qwen_ref.c c11_qwen_ref.h c12_qwen_ref.h c12_qwen_cache.h c21_qwen_p21a.inc p21a_epilogue.h c11b_reference.inc c11b_qwen_ops.h | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) -DYSYX_C11B_NATIVE -c "$<" -o "$@"
 
 $(OUT)/c11b_qwen_chat.o: c11_qwen_chat.c c11b_qwen_z15_cmdq.h z15_cmdq.h hal_reference_c6.h z15_exec_option.h c11_qwen_ref.h c12_qwen_ref.h c11_qwen_bpe.h c11b_qwen_ops.h | $(OUT)
@@ -183,7 +183,7 @@ c18c-check: c18c-math-check
 c18c-math-check: $(OUT)/test-c18c-math
 	"$<"
 
-$(OUT)/test-c18c-math: tests/c18c_math.c c11_qwen_ref.c c12_qwen_ref.h c17_simd.h c18c_profile.h | $(OUT)
+$(OUT)/test-c18c-math: tests/c18c_math.c c11_qwen_ref.c c12_qwen_ref.h c17_simd.h c18c_profile.h c21_qwen_p21a.inc p21a_epilogue.h | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) $(LDFLAGS) "$<" $(LDLIBS) -o "$@"
 
 $(addprefix $(OUT)/,z15_dualhp.o hal_linux_uio.o): z15_dualhp.h z15_cmdq.h

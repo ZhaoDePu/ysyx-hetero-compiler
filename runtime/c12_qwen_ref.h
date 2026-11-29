@@ -59,6 +59,14 @@ typedef struct {
 c18c_qwen_profile c12_qwen_cpu_profile(const qwen_reference *);
 
 const int32_t *c16_qwen_prefill(qwen_reference *, const uint32_t *, unsigned);
+/* Software-only P21A draft. Host bytes exclude explicitly requested diagnostics. */
+typedef struct {
+    uint64_t partial_bytes, host_bytes, diagnostic_bytes;
+} c21_qwen_io;
+
+int c21_qwen_enable(qwen_reference *, int export_logits);
+c21_qwen_io c21_qwen_transfers(const qwen_reference *);
+
 int c20_qwen_select(const qwen_reference *, int suppress_stop, unsigned *id);
 int c14_qwen_block16(const qwen_reference *);
 int c12_qwen_mixed(const qwen_reference *);

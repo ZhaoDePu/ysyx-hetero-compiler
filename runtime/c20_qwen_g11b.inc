@@ -15,27 +15,24 @@ enum {
 static int g11b_select(c11b_z15 *d)
 {
     const char *option = getenv("YSYX_GPU_OFFLOAD");
-    const char *mode = getenv("YSYX_EXEC_MODE");
     const int forced = option && !strcmp(option, "on");
     if (option && strcmp(option, "auto") && strcmp(option, "on") && strcmp(option, "off")) {
         fputs("YSYX_GPU_OFFLOAD requires auto, on or off.\n", stderr);
         return -1;
     }
-    if ((option && !strcmp(option, "off")) || (!forced && mode && strcmp(mode, "auto")))
+    if (!forced)
         return 0;
     if (!d->cmdq || !d->c18_static || d->p19 || d->c19_coalesced || d->compact_readback) {
-        if (forced)
-            fputs("G11B offload requires static S3-H2 CMDQ.\n", stderr);
-        return forced ? -1 : 0;
+        fputs("G11B offload requires static S3-H2 CMDQ.\n", stderr);
+        return -1;
     }
     uint32_t caps;
     if (rd(d, Z15_CAP_FLAGS, &caps))
         return -1;
     const uint32_t required = Z15_CAP_CMDQ | Z15_CAP_P19A | Z15_CAP_GPU_G11B_WARPCORE;
     if ((caps & required) != required) {
-        if (forced)
-            fputs("G11B_UNSUPPORTED: GPU_G11B_WARPCORE bit 8 is clear.\n", stderr);
-        return forced ? -1 : 0;
+        fputs("G11B_UNSUPPORTED: GPU_G11B_WARPCORE bit 8 is clear.\n", stderr);
+        return -1;
     }
     return 1;
 }
