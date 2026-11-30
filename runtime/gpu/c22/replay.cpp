@@ -116,6 +116,27 @@ static void audit_attention_model(Simulation &sim, unsigned layer, unsigned seq,
                 c22_round_state(int64_t(s) * u + int64_t(c) * v, 15);
         }
     }
+    unsigned kv_match = 0;
+    const unsigned tail = C22_KV + (seq - 1) * C22_KV_BYTES;
+    for (unsigned h = 0; h < 4; ++h) {
+        const unsigned addr = h < 2 ? C22_NL_IN + (14 + h) * 256 : C22_NL_AUX + (h - 2) * 256;
+        int32_t x[64];
+        unsigned peak = 0;
+        for (unsigned d = 0; d < 64; ++d) {
+            x[d] = sim.get(addr + 4 * d);
+            peak = std::max(peak, unsigned(std::abs(x[d])));
+        }
+        const unsigned scale = std::max(1u, (peak + 63u) / 127u);
+        kv_match += sim.get(tail + h * 68 + 64) == scale;
+        for (unsigned i = 0; i < 64; i += 4) {
+            const uint32_t got = sim.get(tail + h * 68 + i);
+            for (unsigned d = 0; d < 4; ++d) {
+                const int32_t v = x[i + d];
+                const int q = std::min(127u, (unsigned(std::abs(v)) + scale / 2) / scale);
+                kv_match += int8_t(got >> (8 * d)) == (v < 0 ? -q : q);
+            }
+        }
+    }
     unsigned attention_match = 0;
     for (unsigned group = 0; group < 2; ++group) {
         std::vector<int32_t> keys(seq * 64), values(seq * 64);
@@ -140,7 +161,7 @@ static void audit_attention_model(Simulation &sim, unsigned layer, unsigned seq,
         }
     }
     std::cerr << "attention_rom_model," << layer << ',' << seq << ',' << rope_match << ",1024,"
-              << attention_match << ",896\n";
+              << attention_match << ",896," << kv_match << ",260\n";
 }
 
 static void run_nonlinear(const std::vector<Word> &program, const std::string &file,
@@ -173,6 +194,8 @@ static void run_nonlinear(const std::vector<Word> &program, const std::string &f
     load(sim, C22_NL_AUX, f.read(2 * 64 * 4), 2 * 64 * 4);
     const auto *cache = f.read(seq * C22_KV_BYTES);
     load(sim, C22_KV, cache, (seq - 1) * C22_KV_BYTES);
+    for (unsigned i = 0; i < 14 * 32; ++i)
+        sim.put(C22_ATTN_EXCHANGE + i * 4, 0);
     sim.put(C22_ARGS, seq - 1);
     sim.put(C22_ARGS + 4, seq);
     const double turn = 4294967296.0 / (2.0 * std::acos(-1.0));

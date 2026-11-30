@@ -228,6 +228,31 @@ INLINE void append(unsigned lane)
     dst[16] = scale;
 }
 
+#ifdef C22_PORTABLE_COLLECTIVE
+/* Software rendezvous makes the two physical cohorts exchange each
+ * iteration's partials before either one advances to the next iteration.
+ * Ready/ack have one writer per lane; a separate GPU job initializes them. */
+INLINE void exchange(unsigned head, unsigned lane, unsigned epoch, int max,
+                     uint32_t *a, uint32_t *b)
+{
+    volatile uint32_t *page = PTR(uint32_t, C22_ATTN_EXCHANGE) + head * 32;
+    if (epoch > 1)
+        for (unsigned peer = 0; peer < 8; ++peer)
+            while (page[24 + peer] < epoch - 1) {}
+    page[lane] = *a;
+    page[8 + lane] = *b;
+    page[16 + lane] = epoch;
+    for (unsigned peer = 0; peer < 8; ++peer)
+        while (page[16 + peer] < epoch) {}
+    *a = *b = 0;
+    for (unsigned peer = 0; peer < 8; ++peer) {
+        *a = max ? umax(*a, page[peer]) : *a + page[peer];
+        *b += page[8 + peer];
+    }
+    page[24 + lane] = epoch;
+}
+#endif
+
 /* Fixed-point online attention with native EXP and RCP. Q16 exponents and
  * the Q1.15 SIN/COS path are deliberately measured against C21B Q24. */
 INLINE void attention(unsigned lane, unsigned head)
@@ -253,8 +278,14 @@ INLINE void attention(unsigned lane, unsigned head)
             dot_hi += (q16 >> 8) * code;
             dot_lo += (q16 & 255) * code;
         }
+#ifdef C22_PORTABLE_COLLECTIVE
+        uint32_t hi_bits = (uint32_t)dot_hi, lo_bits = (uint32_t)dot_lo;
+        exchange(head, lane, p + 1, 0, &hi_bits, &lo_bits);
+        const int64_t hi = (int32_t)hi_bits, lo = (int32_t)lo_bits;
+#else
         const int64_t hi = (int32_t)valence_warp_sum(dot_hi, 0);
         const int64_t lo = (int32_t)valence_warp_sum(dot_lo, 0);
+#endif
         const int32_t score = round_shift((hi * 256 + lo) * ks, 19);
         const int32_t next = score > peak ? score : peak;
         const uint32_t prior = valence_exp_broadcast_q16((uint32_t)(peak - next), 0);
@@ -277,7 +308,13 @@ INLINE void attention(unsigned lane, unsigned head)
     uint32_t local_peak = 0;
     for (unsigned d = 0; d < 8; ++d)
         local_peak = umax(local_peak, magnitude(PTR(int32_t, C22_NL_Q16)[base + d * 8 + lane]));
+#ifdef C22_PORTABLE_COLLECTIVE
+    uint32_t unused = 0;
+    exchange(head, lane, length + 1, 1, &local_peak, &unused);
+    const uint32_t scale = umax(1, (local_peak + 63u) / 127u);
+#else
     const uint32_t scale = umax(1, (valence_warp_max(local_peak, 0) + 63u) / 127u);
+#endif
     for (unsigned d = 0; d < 8; ++d) {
         const unsigned at = base + d * 8 + lane;
         const int32_t value = PTR(int32_t, C22_NL_Q16)[at];

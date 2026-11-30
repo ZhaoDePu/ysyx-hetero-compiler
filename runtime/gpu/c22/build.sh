@@ -10,6 +10,9 @@ for hdr in valence_sc_g11.h valence_sc_g12.h; do
 done
 fixed=()
 for x in {24..31}; do fixed+=("-ffixed-x$x"); done
+if [[ "$(printenv C22_PORTABLE_COLLECTIVE || true)" == 1 ]]; then
+    fixed+=(-DC22_PORTABLE_COLLECTIVE)
+fi
 cross=$(printenv C22_RISCV_PREFIX || echo riscv64-linux-gnu-)
 nice -n 15 ionice -c2 -n7 "${cross}gcc" -I"$work/fixtures" -march=rv32im_zicsr -mabi=ilp32 \
     -Os -static -nostdlib -ffreestanding -fno-pic -fno-jump-tables -fno-stack-protector \

@@ -36,6 +36,12 @@ L12、L23。长上下文通过循环给定的 token 流产生，黄金 cache 与
 原 C99 函数。`C22_PROFILE=1` 同时打印每个阶段的拍数、Bank 冲突与退休计数。
 单核计时包含 job 发射及结束，DDR/TMA 与 SoC CDC 另记。
 
+冻结硬件的 8-lane warp reduce 在两个 4-lane cohort 走到不同动态迭代时
+会返回部分结果。可在第二个 scratch 子目录以
+`C22_PORTABLE_COLLECTIVE=1` 重新构建 GPU 镜像，用显式 SRAM rendezvous
+复现实验。回放启动前清空每 head 的 128 B epoch/确认列表。这条诊断路径
+保证同一轮规约只使用完整 cohort，但耗时和与冻结 Q24 黄金的差异仍需验收。
+
 ## 接口缺口
 
 - G12F 临时入口采用 RV32IM_Zicsr ILP32、8T/8W、`ebreak`。每个 warp
