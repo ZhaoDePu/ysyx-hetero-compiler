@@ -69,6 +69,10 @@ int z15_cmdq_place_tail(z15_cmdq_plan *plan, uint32_t low, uint32_t *upper);
 void z15_cmdq_discard_uploaded_bytes(z15_cmdq_plan *plan);
 int z15_cmdq_place(z15_cmdq_plan *plan, uint32_t high_water);
 int z15_cmdq_run(z15_cmdq_plan *plan, const ysyx_hal_t *hal, z15_cmdq_stats *stats);
+/* Reuse a linked arena after the previous owner has stopped fetching it.
+ * The previous plan loses residency even if a later write fails. */
+int z15_cmdq_patch_linked(z15_cmdq_plan *next, z15_cmdq_plan *previous,
+                          const ysyx_hal_t *hal, uint64_t *bytes);
 void z15_cmdq_report(FILE *out, const z15_cmdq_stats *stats);
 
 #endif

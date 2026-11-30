@@ -42,7 +42,7 @@ struct qwen_reference {
     c12_qwen_device c12_device;
     int32_t *g11b_score_buffer;
     unsigned g11b_picks[2];
-    int g11b_picks_valid;
+    int g11b_picks_valid, c22_graph_ready;
     int p21a_enabled, p21a_export_logits;
     c21_qwen_io p21a_io;
     c12_qwen_capture *c12_capture, *prefill_trace;
@@ -879,6 +879,7 @@ int c12_qwen_set_device(qwen_reference *m, const c12_qwen_device *ops, uint32_t 
             return -1;
     }
     m->c12_device = *ops;
+    m->c22_graph_ready = 0;
     m->c12_hardware_layers = layers;
     return 0;
 }
@@ -1257,6 +1258,41 @@ static int emit_logits(qwen_reference *m, activation *input)
     return 0;
 }
 
+static const int32_t *process_c22(qwen_reference *m, int logits)
+{
+    const c12_qwen_device *dev = &m->c12_device;
+    const activation unused = {0};
+    c22_graph graph;
+    /* Projection metadata is immutable. The backend consumes it only during initialization. */
+    const c22_graph *init = NULL;
+    if (!m->c22_graph_ready) {
+        for (unsigned i = 0; i < QWEN_LAYERS; ++i) {
+            const block *b = m->layer + i;
+            const matrix *const p[] = {&b->q, &b->k, &b->v, &b->o, &b->gate, &b->up, &b->down};
+            for (unsigned j = 0; j < C22_PROJECTIONS; ++j)
+                graph.layer[i].projections[j] = epilogue_job(p[j], &unused);
+            graph.layer[i].norm_in = b->rms_in;
+            graph.layer[i].norm_ffn = b->rms_ffn;
+        }
+        graph.head = epilogue_job(&m->embedding, &unused);
+        graph.norm_final = m->rms;
+        graph.rope_base = m->rope;
+        init = &graph;
+    }
+    c12_qwen_capture *trace = prefill_capture(m, m->c12_layer, m->position);
+    c12_qwen_capture *capture = m->c12_capture ? m->c12_capture : trace;
+    if (m->capture || m->vectors ||
+        dev->p22_fused(dev->ctx, init, m->position, m->x,
+                       logits ? m->g11b_picks : NULL, m->c12_layer, capture))
+        return NULL;
+    if (trace && trace != capture)
+        *trace = *capture;
+    m->c22_graph_ready = 1;
+    m->g11b_picks_valid = !!logits;
+    ++m->position;
+    return m->logits;
+}
+
 static const int32_t *process_q16(qwen_reference *m, unsigned token, int logits)
 {
     if (!m || token >= QWEN_VOCAB || m->position >= m->context)
@@ -1264,6 +1300,8 @@ static const int32_t *process_q16(qwen_reference *m, unsigned token, int logits)
     activation input;
     embed(&m->embedding, token, m->x);
     const uint8_t *rope = m->rope + (size_t)m->position * QWEN_HEAD_DIM * 4;
+    if (m->c12_device.p22_fused)
+        return process_c22(m, logits);
     for (unsigned i = 0; i < QWEN_LAYERS; ++i) {
         const block *b = m->layer + i;
         const int capture_norm = i == 0 && m->vectors;
@@ -1568,3 +1606,7 @@ int qwen_reference_lm_input(const qwen_reference *m, int8_t out[QWEN_HIDDEN],
     *scale_q16 = (uint32_t)input.scale;
     return 0;
 }
+
+#ifdef YSYX_C22_RTL_SEED
+#include "tests/c22_rtl_seed.inc"
+#endif

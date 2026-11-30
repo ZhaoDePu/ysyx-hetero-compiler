@@ -9,6 +9,7 @@
 #include <string.h>
 
 uint64_t ysyx_verilator_tma_tensor(const ysyx_hal_t *hal);
+int c22_rtl_seed(qwen_reference *, qwen_reference *, const ysyx_hal_t *, unsigned);
 void ysyx_verilator_p21b_counters(const ysyx_hal_t *, uint64_t [8]);
 
 static unsigned greedy(const int32_t *scores)
@@ -39,9 +40,10 @@ static int replay_step(qwen_reference *gold, qwen_reference *sim, c11b_z15 *dev,
     c12_qwen_capture reference = {0}, observed = {0};
     ysyx_stats_t before, after;
     z15_hp1_stats hp_before, hp_after;
+    const int capture = !getenv("YSYX_C22_TEST_TOKEN_ONLY");
     if (z15_dualhp_stats(hal, &hp_before) ||
-        c12_qwen_capture_layer(gold, layer, &reference) ||
-        c12_qwen_capture_layer(sim, layer, &observed) ||
+        (capture && (c12_qwen_capture_layer(gold, layer, &reference) ||
+                     c12_qwen_capture_layer(sim, layer, &observed))) ||
         c11b_z15_stats(dev, &before))
         return -1;
     const valence_submission_stats before_submit = c11b_z15_submission_stats(dev);
@@ -54,9 +56,9 @@ static int replay_step(qwen_reference *gold, qwen_reference *sim, c11b_z15 *dev,
     const int32_t *got = qwen_reference_step(sim, id);
     if (!want || !got || c11b_z15_stats(dev, &after))
         return -1;
-    if (memcmp(observed.hidden, reference.hidden, sizeof(reference.hidden)) ||
-        observed.cache_bytes != reference.cache_bytes ||
-        memcmp(observed.cache, reference.cache, reference.cache_bytes) ||
+    if ((capture && (memcmp(observed.hidden, reference.hidden, sizeof(reference.hidden)) ||
+                     observed.cache_bytes != reference.cache_bytes ||
+                     memcmp(observed.cache, reference.cache, reference.cache_bytes))) ||
         !match_head(sim, want, got, compact)) {
         fprintf(stderr, "Tensor mismatch layer=%u pos=%u token=%u\n", layer, pos, id);
         return -1;
@@ -82,7 +84,7 @@ static int replay_step(qwen_reference *gold, qwen_reference *sim, c11b_z15 *dev,
            " mmio_writes=%" PRIu64 " doorbells=%" PRIu64 " host_reads=%" PRIu64
            " host_writes=%" PRIu64 " arm_reads=%" PRIu64 " arm_writes=%" PRIu64
            " cmdq_batches=%" PRIu64 " cmdq_commands=%" PRIu64 " cmdq_cycles=%" PRIu64 " decode_upload_bytes=%" PRIu64 " tma_npu_overlap=%" PRIu64 "\n",
-           layer, pos, id, *next, is_decode ? "decode" : "prefill", sizeof(reference.hidden),
+           layer, pos, id, *next, is_decode ? "decode" : "prefill", capture ? sizeof(reference.hidden) : (size_t)0,
            reference.cache_bytes, compact ? (size_t)0 : QWEN_VOCAB * sizeof(*want), check_head,
            after.wall_ticks - before.wall_ticks, after.npu_ticks - before.npu_ticks,
            after.gpu_ticks - before.gpu_ticks, after.observed.dma_busy_ticks - before.observed.dma_busy_ticks,
@@ -103,6 +105,13 @@ static int replay_step(qwen_reference *gold, qwen_reference *sim, c11b_z15 *dev,
     uint64_t read_bytes = 0;
     for (unsigned k = 0; k < VALENCE_READ_KINDS; ++k)
         read_bytes += after_submit.read_bytes[k] - before_submit.read_bytes[k];
+    if (!capture && compact &&
+        (read_bytes != 32 || after_submit.host_reads - before_submit.host_reads != 1 ||
+         queue_after.starts - queue_before.starts != 1 ||
+         after_submit.doorbells - before_submit.doorbells != 1)) {
+        fprintf(stderr, "C22 single-START/32-byte gate failed at position %u\n", pos);
+        return -1;
+    }
     printf("C20_PS_IO layer=%u pos=%u h2d=%" PRIu64 " d2h=%" PRIu64 "\n",
            layer, pos, after_submit.host_write_bytes - before_submit.host_write_bytes, read_bytes);
     static const char *const kinds[] = {"qkv", "o", "gate_up", "down", "head", "other"};
@@ -121,21 +130,21 @@ static int replay_step(qwen_reference *gold, qwen_reference *sim, c11b_z15 *dev,
 }
 
 static int replay(qwen_reference *gold, qwen_reference *sim, c11b_z15 *dev,
-                  const ysyx_hal_t *hal, FILE *tokens, unsigned layer, unsigned decode, int check_head, int compact)
+                  const ysyx_hal_t *hal, FILE *tokens, unsigned layer, unsigned decode, int check_head, int compact, unsigned seed)
 {
-    unsigned pos = 0, id, next = 0;
+    unsigned pos = seed, id, next = 0;
     for (int n; (n = fscanf(tokens, "%u", &id)) != EOF; ++pos) {
         if (n != 1 || replay_step(gold, sim, dev, hal, pos, id, layer, 0, check_head, compact, &next))
             return -1;
     }
-    if (!pos || ferror(tokens))
+    if (pos == seed || ferror(tokens))
         return -1;
     for (unsigned step = 0; step < decode; ++step) {
         if (replay_step(gold, sim, dev, hal, pos + step, next, layer, 1, check_head, compact, &next))
             return -1;
     }
     printf("C12_RTL_PASS layer=%u prefill=%u decode=%u head_npu=%d\n",
-           layer, pos, decode, check_head);
+           layer, pos - seed, decode, check_head);
     return 0;
 }
 
@@ -180,7 +189,18 @@ int main(int argc, char **argv)
     c12_z15_p22_chat(dev, getenv("YSYX_C22_TEST_TOP") != NULL);
     if (!dev || c12_z15_attach(rtl, dev, mask))
         goto done;
-    rc = replay(cpu, rtl, dev, &hal, ids, layer, decode, head, compact) != 0;
+    const char *seed_spec = getenv("YSYX_C22_TEST_KV_SEED");
+    unsigned seed = 0;
+    if (seed_spec) {
+        char *end;
+        const unsigned long n = strtoul(seed_spec, &end, 10);
+        if (!n || *end || n >= qwen_reference_context(cpu) ||
+            c22_rtl_seed(cpu, rtl, &hal, (unsigned)n))
+            goto done;
+        seed = (unsigned)n;
+        printf("C22_KV_SEED positions=%u layers=%u\n", seed, QWEN_LAYERS);
+    }
+    rc = replay(cpu, rtl, dev, &hal, ids, layer, decode, head, compact, seed) != 0;
 done:
     if (rc)
         fprintf(stderr, "C12 frozen replay failed: %s\n", error ? error : "check inputs and AXI log");

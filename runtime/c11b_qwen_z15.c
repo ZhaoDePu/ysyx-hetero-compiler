@@ -85,6 +85,7 @@ struct c11b_z15 {
     unsigned p21a_meta_count, p21a_meta_used;
     struct { unsigned weights, offset; } p21a_meta[2 * QWEN_LAYERS];
     z15_cmdq_plan *queue;
+    struct c22_fused *fused;
     z15_cmdq_stats queued;
     uint32_t config_values[P17_WEIGHT_CONFIG / 4 + 1];
     uint8_t config_known[P17_WEIGHT_CONFIG / 4 + 1];
@@ -1551,6 +1552,7 @@ const c11b_ops *c11b_z15_ops(c11b_z15 *d)
 }
 
 static void g11b_close(c11b_z15 *d);
+static void c22_close(struct c22_fused *f);
 
 void c11b_z15_close(c11b_z15 *d)
 {
@@ -1558,6 +1560,7 @@ void c11b_z15_close(c11b_z15 *d)
         if (d->g11b)
             g11b_close(d);
         z15_cmdq_destroy(d->queue);
+        c22_close(d->fused);
         for (unsigned i = 0; i < d->cache_count; ++i)
             z15_cmdq_destroy(d->plans[i].plan);
         free(d->repack_buffer);
@@ -1641,6 +1644,7 @@ static int p22_tri_wait(c11b_z15 *d, unsigned mask, const z15_p22_rect rect[3])
 
 #include "c21b_p21a_pipeline.inc"
 #include "c22_p22b_attention.inc"
+#include "c22_fused.inc"
 
 static int p22_q8(void *opaque, unsigned n, const int32_t *x, const void *y,
                   int8_t *a8, int32_t *scales)
@@ -1747,6 +1751,10 @@ int c12_z15_attach(qwen_reference *m, c11b_z15 *d, uint32_t layers)
                 ops.residual = NULL;
                 const char *tri = getenv("YSYX_P22_TRI_WEIGHTS");
                 d->p22_tri_weights = tri && !strcmp(tri, "1");
+                const char *single = getenv("YSYX_P22_SINGLE");
+                if (single && !strcmp(single, "1") && !d->p22_tri_weights &&
+                    layers == (UINT32_C(1) << (QWEN_LAYERS + 1u)) - 1u)
+                    ops.p22_fused = c22_fused_step;
             }
             const char *q8 = getenv("YSYX_P22_Q8");
             if ((d->p22_b || (q8 && !strcmp(q8, "1"))) && (d->capabilities & Z15_CAP_P22_Q8))

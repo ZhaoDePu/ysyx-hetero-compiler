@@ -49,11 +49,11 @@ $(OUT)/c11b_rope_words.h: ../tools/c11b_emit_rope.py ../hetero_compiler/c11_qwen
 	cd .. && python3 -B -m tools.c11b_emit_rope > "$@.tmp"
 	mv -f -- "$@.tmp" "$@"
 
-$(OUT)/c11b_qwen_z15.o: c11b_qwen_z15.c c20_qwen_g11b.inc c21_p21a_z15.inc c21b_p21a_pipeline.inc c22_p22b_attention.inc gpu/c20_g11b_layout.h gpu/c20_g11b_words.h c11b_qwen_z15_cmdq.h z15_cmdq.h z15_p22.h c11b_qwen_ops.h c12_qwen_ref.h $(OUT)/c11b_rope_words.h
+$(OUT)/c11b_qwen_z15.o: c11b_qwen_z15.c c20_qwen_g11b.inc c21_p21a_z15.inc c21b_p21a_pipeline.inc c22_p22b_attention.inc c22_fused.inc gpu/c20_g11b_layout.h gpu/c20_g11b_words.h c11b_qwen_z15_cmdq.h z15_cmdq.h z15_p22.h c11b_qwen_ops.h c12_qwen_ref.h $(OUT)/c11b_rope_words.h
 	$(CC) $(CFLAGS) -I"$(OUT)" -c "$<" -o "$@"
 
-$(OUT)/c11b_qwen_ref.o: c11_qwen_ref.c c11_qwen_ref.h c12_qwen_ref.h c12_qwen_cache.h c21_qwen_p21a.inc p21a_epilogue.h c11b_reference.inc c11b_qwen_ops.h
-	$(CC) $(CFLAGS) -DYSYX_C11B_NATIVE -mavx2 -c "$<" -o "$@"
+$(OUT)/c11b_qwen_ref.o: c11_qwen_ref.c c11_qwen_ref.h c12_qwen_ref.h c12_qwen_cache.h c21_qwen_p21a.inc p21a_epilogue.h c11b_reference.inc c11b_qwen_ops.h tests/c22_rtl_seed.inc
+	$(CC) $(CFLAGS) -DYSYX_C11B_NATIVE -DYSYX_C22_RTL_SEED -I. -mavx2 -c "$<" -o "$@"
 
 $(OUT)/c11b_layer0.o: tests/c11b_layer0.c c11_qwen_ref.h c11b_qwen_ops.h
 	$(CC) $(CFLAGS) -DYSYX_C11B_NATIVE -DYSYX_WITH_VERILATOR -I. -c "$<" -o "$@"

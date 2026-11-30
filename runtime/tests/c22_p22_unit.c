@@ -84,8 +84,52 @@ static int append_route(void *opaque, const z15_p22_tma_job *j)
     return 0;
 }
 
+static z15_cmdq_plan *patch_plan(unsigned a, unsigned b, int grow)
+{
+    z15_cmdq_plan *q = z15_cmdq_create();
+    assert(q && !z15_cmdq_allow_p22_link(q, 0x7fff));
+    assert(!z15_cmdq_add(q, CMDQ_WRITE, Z15_SCRATCH, a));
+    assert(!z15_cmdq_next_link_segment(q));
+    assert(!z15_cmdq_add(q, CMDQ_WRITE, Z15_SCRATCH, b));
+    if (grow)
+        assert(!z15_cmdq_add(q, CMDQ_NOP, 0, 0));
+    assert(!z15_cmdq_place_bounded(q, 0, 160));
+    return q;
+}
+
+static void check_patch(void)
+{
+    mock m = {.caps = 0x7fff}, other = {.caps = 0x7fff};
+    ysyx_hal_t hal = hal_for(&m), foreign = hal_for(&other);
+    z15_cmdq_plan *cold = patch_plan(32, 164, 0);
+    z15_cmdq_plan *warm = patch_plan(33, 0, 0);
+    z15_cmdq_plan *same = patch_plan(33, 0, 0);
+    z15_cmdq_plan *grown = patch_plan(33, 0, 1);
+    z15_cmdq_stats stats;
+    uint64_t patched = 0;
+    assert(!z15_cmdq_run(cold, &hal, &stats) && stats.upload_bytes == 40 && stats.starts == 1);
+    assert(z15_cmdq_patch_linked(warm, cold, &foreign, &patched) && !patched && !other.uploads);
+    m.caps = 0x3ff;
+    assert(z15_cmdq_patch_linked(warm, cold, &hal, &patched) && !patched);
+    m.caps = 0x7fff;
+    assert(!z15_cmdq_patch_linked(warm, cold, &hal, &patched) && patched == 8);
+    assert(word(m.ddr) == UINT64_C(0x1000000800000021));
+    assert(word(m.ddr + 32) == UINT64_C(0x1000000800000000));
+    assert(!z15_cmdq_run(warm, &hal, &stats) && !stats.upload_bytes && stats.starts == 1);
+    patched = 0;
+    assert(!z15_cmdq_patch_linked(same, warm, &hal, &patched) && !patched);
+    assert(!z15_cmdq_run(same, &hal, &stats) && !stats.upload_bytes && stats.starts == 1);
+    assert(!z15_cmdq_patch_linked(grown, same, &hal, &patched) && patched > 0);
+    assert(!z15_cmdq_run(grown, &hal, &stats) && !stats.upload_bytes && stats.completed == 6);
+    z15_cmdq_destroy(grown);
+    z15_cmdq_destroy(same);
+    z15_cmdq_destroy(warm);
+    z15_cmdq_destroy(cold);
+}
+
 int main(void)
 {
+    check_patch();
     uint64_t link;
     assert(!z15_cmdq_encode_link(0x40000008, 262144, &link) && link == UINT64_C(0x8400000040000008));
     assert(z15_cmdq_encode_link(0x3ffffff8, 1, &link));
@@ -174,6 +218,6 @@ int main(void)
     span.sram = 0x8000;
     span.tag = UINT32_MAX;
     assert(z15_p22_route_weights(&backend, &span, weights));
-    puts("C22_UNIT PASS wire fields, legacy caps, arena, ownership, rank sequence, Q8 extents and HP3 stripe plan");
+    puts("C22_UNIT PASS wire fields, legacy caps, arena, ownership, rank sequence, Q8 extents, HP3 stripe plan and resident LINK patches");
     return 0;
 }

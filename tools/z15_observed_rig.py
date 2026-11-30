@@ -124,6 +124,19 @@ def observe(source, gpu_step=2, gpu_divisor=3, *, p17=False, p19a=False, p20a=Fa
     return result
 
 
+def c22_timing(source):
+    source = substitute(source, "    unsigned transactions=0;",
+                        "    unsigned transactions=0;\n    uint32_t c22_mark=0;")
+    return substitute(source, "            const bool dma=r->", """            const uint32_t marker=r->z15_bd_axi_shell__DOT__implementation__DOT__scratch;
+            if (marker != c22_mark && (marker & 0xffff0000u) == 0xc22b0000u)
+                std::fprintf(stderr, "C22_MARK stage=%u tick=%llu hp3_read=%llu hp3_write=%llu gpu=%llu\\n",
+                             marker & 0xffffu, (unsigned long long)tick_count,
+                             (unsigned long long)hp3_read_bytes, (unsigned long long)hp3_write_bytes,
+                             (unsigned long long)c2_gpu_clock);
+            c22_mark=marker;
+            const bool dma=r->""")
+
+
 def paged_ddr(source):
     """Preserve zero-filled DDR bytes and the BFM's AXI timing, without byte maps."""
     return substitute(source, "    std::map<uint32_t,uint8_t> ddr;",
@@ -152,10 +165,13 @@ if __name__ == "__main__":
     cli.add_argument("--p17", action="store_true", help="instrument the pinned Phase 17 board rig")
     cli.add_argument("--p19a", action="store_true", help="count TMA TRANSFER cycles concurrent with TC")
     cli.add_argument("--p20a", action="store_true", help="sample both frozen Phase 20A ports")
+    cli.add_argument("--p22-timing", action="store_true", help="record C22 queue scratch markers")
     args = cli.parse_args()
     step, divisor = map(int, args.gpu_clock_ratio.split(":"))
     instrumented = observe(args.src.read_text(encoding="utf-8"), step, divisor, p17=args.p17 or args.p20a,
                            p19a=args.p19a or args.p20a, p20a=args.p20a)
     if args.paged_ddr:
         instrumented = "#include <array>\n#include <memory>\n#include <vector>\n" + paged_ddr(instrumented)
+    if args.p22_timing:
+        instrumented = "#define Z15_TEST_HP3\n" + c22_timing(instrumented)
     args.dst.write_text(instrumented, encoding="utf-8")

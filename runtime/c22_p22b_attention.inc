@@ -32,6 +32,33 @@ static int p22_hp3(c11b_z15 *d, unsigned ddr, unsigned sram, unsigned bytes,
     return p22_tri_wait(d, 4, rect);
 }
 
+static int p22_gqa_tiles(c11b_z15 *d, unsigned layer_ddr, unsigned valid,
+                         unsigned query, unsigned context, unsigned stage)
+{
+    unsigned tag = 3;
+    const unsigned prefix_bytes = (valid * Z15_P22_KV_RECORD + 31u) & ~31u;
+    const int keep_prefix = prefix_bytes <= Z15_HALF_BYTES - stage;
+    if (keep_prefix && p22_hp3(d, layer_ddr, stage, prefix_bytes, 0, tag++))
+        return -1;
+    for (unsigned head = 0; head < QWEN_HEADS; ++head) {
+        z15_p22_attention state = {0};
+        if (z15_p22_gqa_begin(d->queue, d->capabilities, &state, query + head * 256, valid, head))
+            return -1;
+        for (unsigned pass = 0; pass < 2; ++pass)
+            for (unsigned first = 0; first < valid; first += Z15_P22_KV_TILE) {
+                const unsigned left = valid - first;
+                const unsigned n = left < Z15_P22_KV_TILE ? left : Z15_P22_KV_TILE;
+                const unsigned bytes = (n * Z15_P22_KV_RECORD + 31u) & ~31u;
+                const unsigned local = stage + (keep_prefix ? first * Z15_P22_KV_RECORD : 0u);
+                if ((!keep_prefix && p22_hp3(d, layer_ddr + first * Z15_P22_KV_RECORD, local, bytes, 0, tag++)) ||
+                    z15_p22_gqa_tile(d->queue, d->capabilities, &state, local,
+                                     context + head * 256, first, n, pass))
+                    return -1;
+            }
+    }
+    return 0;
+}
+
 static int p22_attention(void *opaque, unsigned layer, unsigned pos,
                          const int32_t *q, const int32_t *k, const int32_t *v,
                          const uint8_t *rope, int8_t *a8, int32_t *scale, uint8_t *captured_kv)
@@ -66,27 +93,8 @@ static int p22_attention(void *opaque, unsigned layer, unsigned pos,
     d->queue_pending = 1;
     if (p22_hp3(d, pair, PAIR, pair_bytes, 1, 2))
         return -1;
-    unsigned tag = 3;
-    const unsigned prefix_bytes = (valid * Z15_P22_KV_RECORD + 31u) & ~31u;
-    const int keep_prefix = prefix_bytes <= Z15_HALF_BYTES - STAGE;
-    if (keep_prefix && p22_hp3(d, layer_ddr, STAGE, prefix_bytes, 0, tag++))
+    if (p22_gqa_tiles(d, layer_ddr, valid, Q, CTX, STAGE))
         return -1;
-    for (unsigned head = 0; head < QWEN_HEADS; ++head) {
-        z15_p22_attention state = {0};
-        if (z15_p22_gqa_begin(d->queue, d->capabilities, &state, Q + head * 256, valid, head))
-            return -1;
-        for (unsigned pass = 0; pass < 2; ++pass)
-            for (unsigned first = 0; first < valid; first += Z15_P22_KV_TILE) {
-                const unsigned left = valid - first;
-                const unsigned n = left < Z15_P22_KV_TILE ? left : Z15_P22_KV_TILE;
-                const unsigned bytes = (n * Z15_P22_KV_RECORD + 31u) & ~31u;
-                const unsigned local = STAGE + (keep_prefix ? first * Z15_P22_KV_RECORD : 0u);
-                if ((!keep_prefix && p22_hp3(d, layer_ddr + first * Z15_P22_KV_RECORD, local, bytes, 0, tag++)) ||
-                    z15_p22_gqa_tile(d->queue, d->capabilities, &state, local,
-                                     CTX + head * 256, first, n, pass))
-                    return -1;
-            }
-    }
     if (z15_p22_g64(d->queue, d->capabilities, QWEN_HIDDEN, CTX, A8, SCALE))
         return -1;
     memset(d->config_known + Z15_EW_A / 4, 0, (Z15_EW_FLAGS - Z15_EW_A) / 4 + 1);

@@ -34,6 +34,17 @@ typedef struct {
 
 int c21_qwen_compatible(const qwen_reference *);
 
+enum { C22_Q, C22_K, C22_V, C22_O, C22_GATE, C22_UP, C22_DOWN, C22_PROJECTIONS };
+typedef struct {
+    c21_projection projections[C22_PROJECTIONS];
+    const uint8_t *norm_in, *norm_ffn;
+} c22_layer;
+typedef struct {
+    c22_layer layer[QWEN_LAYERS];
+    c21_projection head;
+    const uint8_t *norm_final, *rope_base;
+} c22_graph;
+
 typedef struct {
     int (*epilogue)(void *, const c21_projection *, int32_t *);
     int (*epilogue_pair)(void *, const c21_projection *, int32_t *, int32_t *);
@@ -61,6 +72,8 @@ typedef struct {
     int (*g11b_norm)(void *, const int32_t *, const uint8_t *, int32_t *, int8_t *, int32_t *);
     int (*g11b_softmax)(void *, const uint8_t *, int32_t *, unsigned, uint64_t *);
     int (*g11b_top)(void *, const int32_t *, unsigned[2]);
+    int (*p22_fused)(void *, const c22_graph *, unsigned, const int32_t *,
+                     unsigned *, unsigned, c12_qwen_capture *);
     int (*p22_head)(void *, const c21_projection *, unsigned[2]);
     int (*p22_q8)(void *, unsigned, const int32_t *, const void *, int8_t *, int32_t *);
     int (*p22_attention)(void *, unsigned, unsigned, const int32_t *, const int32_t *,

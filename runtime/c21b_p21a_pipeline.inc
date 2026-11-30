@@ -151,12 +151,13 @@ static int p21b_epilogue(c11b_z15 *d, p21b_tile t, z15_p22_rank *rank)
     return config(d, regs, sizeof(regs) / sizeof(regs[0])) || action(d, Z15_START_EW);
 }
 
-static int p21b_plan(c11b_z15 *d, const p21b_matrix *m, unsigned count, z15_p22_rank *rank)
+static int p21b_plan(c11b_z15 *d, const p21b_matrix *m, unsigned count, z15_p22_rank *rank,
+                     int a8_in_half0)
 {
     const unsigned tiles = (m->n + m->cols - 1) / m->cols * count;
     const unsigned activation_bytes = m->k + 320;
     const unsigned tma_idle = Z15_TMA_BUSY | Z15_TMA_FAULT;
-    if (dma(d, d->ring, 0, activation_bytes, 0) ||
+    if ((!a8_in_half0 && dma(d, d->ring, 0, activation_bytes, 0)) ||
         (tiles > 1 && dma(d, d->ring, Z15_HALF_BYTES, activation_bytes, 0)) ||
         p21b_weights(d, p21b_at(m, count, 0), 0) ||
         p21b_metadata(d, p21b_at(m, count, 0)))
@@ -230,7 +231,7 @@ static int p21b_run(c11b_z15 *d, const c21_projection *p, unsigned count, int32_
     if (host_write(d, d->ring, activation, p->k + 320))
         return -1;
     const int hit = cached_start(d, &key);
-    if (hit < 0 || (!hit && p21b_plan(d, m, count, picks ? &rank : NULL)))
+    if (hit < 0 || (!hit && p21b_plan(d, m, count, picks ? &rank : NULL, 0)))
         return -1;
     if (picks) {
         uint8_t result[32];

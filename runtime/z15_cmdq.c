@@ -503,6 +503,66 @@ int z15_cmdq_run(z15_cmdq_plan *plan, const ysyx_hal_t *hal, z15_cmdq_stats *s)
     return 0;
 }
 
+int z15_cmdq_patch_linked(z15_cmdq_plan *next, z15_cmdq_plan *previous,
+                          const ysyx_hal_t *hal, uint64_t *bytes)
+{
+    if (!previous)
+        return 0;
+    if (!next || !hal || !bytes || next == previous || !next->placed ||
+        !next->linked || next->uploaded || !next->bytes ||
+        !previous->bytes || !previous->uploaded || !previous->linked ||
+        previous->linked_owner != hal || previous->linked_owner_ctx != hal->ctx ||
+        next->batches[0].offset != previous->batches[0].offset ||
+        next->image || previous->image)
+        return -1;
+    const unsigned caps = Z15_CAP_CMDQ | Z15_CAP_P22_LINK |
+                          (next->tri ? Z15_CAP_P22_TRI : 0u);
+    if ((hardware_capabilities(hal) & caps) != caps || !z15_cmdq_idle(hal))
+        return -1;
+
+    previous->uploaded = 0;
+    for (size_t i = 0; i < next->batch_count; ++i) {
+        const batch_t *b = next->batches + i;
+        const batch_t *last = i < previous->batch_count ? previous->batches + i : NULL;
+        const uint8_t *now = next->bytes + b->first * 8u;
+        const size_t common = !last || last->offset != b->offset ? 0 :
+                              last->count < b->count ? last->count : b->count;
+        const uint8_t *old = common ? previous->bytes + last->first * 8u : NULL;
+        uint32_t first = 0, limit = 0;
+        for (size_t j = 0; j < common; ++j, now += 8, old += 8) {
+            if (!memcmp(now, old, 8))
+                continue;
+            const uint32_t at = b->offset + (uint32_t)(j * 8u);
+            const unsigned length = memcmp(now + 4, old + 4, 4) ? 8u : 4u;
+            if (limit && (first >> 12) != (at >> 12)) {
+                if (hal->cache_sync(hal->ctx, first, limit - first, YSYX_SYNC_FOR_DEVICE))
+                    return -1;
+                limit = 0;
+            }
+            if (hal->ddr_write(hal->ctx, at, now, length))
+                return -1;
+            if (!limit)
+                first = at;
+            limit = at + length;
+            *bytes += length;
+        }
+        if (limit && hal->cache_sync(hal->ctx, first, limit - first, YSYX_SYNC_FOR_DEVICE))
+            return -1;
+        if (common < b->count) {
+            const uint32_t at = b->offset + (uint32_t)(common * 8u);
+            const size_t length = (b->count - common) * 8u;
+            if (hal->ddr_write(hal->ctx, at, now, length) ||
+                hal->cache_sync(hal->ctx, at, length, YSYX_SYNC_FOR_DEVICE))
+                return -1;
+            *bytes += length;
+        }
+    }
+    next->uploaded = 1;
+    next->linked_owner = hal;
+    next->linked_owner_ctx = hal->ctx;
+    return 0;
+}
+
 void z15_cmdq_report(FILE *out, const z15_cmdq_stats *s)
 {
     fprintf(out, "CMDQ starts=%" PRIu64 " commands=%" PRIu64 " cycles=%" PRIu64
