@@ -4,17 +4,20 @@ from hetero_compiler.c11_qwen_rope import make_rope_image
 from hetero_compiler.gpu import Program, _EXIT
 
 
-def make_residual_image():
+def make_residual_image(byte_base=0):
+    if byte_base & 3:
+        raise ValueError("residual base must be word-aligned")
+    base = byte_base // 4
     program = Program(None)
     entries = []
     for warp in range(4):
         entries.append(4 * len(program.words))
-        program.li(15, warp * 16)
+        program.li(15, base + warp * 16)
         program.jump("residual")
     program.label("residual")
     program.emit(0xCC3022F3)
     program.arithmetic(5, 5, 15)
-    program.li(1, 896)  # hidden width
+    program.li(1, base + 896)  # end of hidden vector
     program.li(4, 0x2000)  # right-hand scratch vector
     program.li(7, -(1 << 26))
     program.li(8, 1 << 26)
@@ -142,6 +145,8 @@ def main():
     emit_kernel("c11b_rope", words, [job["entry"] for job in jobs])
     words, entries = make_residual_image()
     emit_kernel("c12_residual", words, entries)
+    words, entries = make_residual_image(0x8000)
+    emit_kernel("c22_residual", words, entries)
     words, entries = make_block16_reduce_image()
     emit_kernel("c18b_reduce", words, entries)
     words, entries = make_pack21_image()

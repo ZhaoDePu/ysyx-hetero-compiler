@@ -5,16 +5,17 @@ enum {
     C22_EMBED = 0x02000, C22_QKV = 0x03000, C22_PROJ = 0x05000,
     C22_GATE_DDR = 0x08000, C22_UP_DDR = 0x0d000, C22_RESULT = 0x12000,
     C22_CAPTURE = 0x12800, C22_QUEUE = 0x20000,
-    C22_HIDDEN_SRAM = 0xa0000, C22_DELTA = 0xa2000, C22_GAMMA = 0xa4000,
+    C22_GPU_PAGE = 0xc0000, C22_HIDDEN_SRAM = C22_GPU_PAGE + 0x8000,
+    C22_DELTA = C22_GPU_PAGE + 0xa000, C22_GAMMA = 0xa4000,
     C22_GATE_SRAM = 0xb0000, C22_UP_SRAM = 0xb5000,
-    C22_TRIG = 0xba000, C22_QUERY = 0xbb000, C22_PAIR = 0xbc000,
+    C22_TRIG = 0xcd000, C22_QUERY = 0xbb000, C22_PAIR = 0xbc000,
     C22_CONTEXT = 0xbd000, C22_QKV_SRAM = 0xc0000, C22_KV_STAGE = 0xd0000,
     C22_LONG_KV = 0x08000,
     C22_HIDDEN_BYTES = QWEN_HIDDEN * 4u, C22_RESIDUAL_PC = 0x1000
 };
 
-typedef char c22_long_kv_does_not_overlap_hidden[
-    C22_LONG_KV + P22_KV_LAYER_BYTES <= C22_HIDDEN_SRAM ? 1 : -1];
+typedef char c22_long_kv_does_not_overlap_live_attention[
+    C22_LONG_KV + P22_KV_LAYER_BYTES <= C22_QUERY ? 1 : -1];
 
 typedef struct {
     p21b_matrix proj[C22_PROJECTIONS];
@@ -36,6 +37,14 @@ static void c22_close(struct c22_fused *f)
     }
 }
 
+/* Down W8 uses the largest weight tile. Hidden and RoPE live over all
+ * projections. The other tensor buffers borrow Half-0 at disjoint times. */
+static int c22_shape(c11b_z15 *d, const c21_projection *p, p21b_matrix *m)
+{
+    return p21b_shape(d, p, m, 0) ||
+           P21B_WEIGHT + m->planes * m->groups * m->cols * m->bytes > C22_HIDDEN_SRAM;
+}
+
 static int c22_prepare(c11b_z15 *d, const c22_graph *graph)
 {
     if (!graph || d->fused || d->queue_pending)
@@ -47,7 +56,7 @@ static int c22_prepare(c11b_z15 *d, const c22_graph *graph)
     d->queue_base = d->ring + C22_QUEUE;
     if (resident_offset(d, graph->rope_base, 256, &f->rope) ||
         resident_offset(d, graph->norm_final, C22_HIDDEN_BYTES, &f->final_gamma) ||
-        p21b_shape(d, &graph->head, &f->head, 0))
+        c22_shape(d, &graph->head, &f->head))
         return -1;
     f->head.result = d->ring + C22_RESULT;
     const unsigned output[C22_PROJECTIONS] = {
@@ -61,7 +70,7 @@ static int c22_prepare(c11b_z15 *d, const c22_graph *graph)
             resident_offset(d, layer->norm_ffn, C22_HIDDEN_BYTES, &plan->ffn_gamma))
             return -1;
         for (unsigned j = 0; j < C22_PROJECTIONS; ++j) {
-            if (p21b_shape(d, layer->projections + j, plan->proj + j, 0))
+            if (c22_shape(d, layer->projections + j, plan->proj + j))
                 return -1;
             plan->proj[j].result = d->ring + output[j];
         }
@@ -71,8 +80,8 @@ static int c22_prepare(c11b_z15 *d, const c22_graph *graph)
             gate->cols != up->cols)
             return -1;
     }
-    for (size_t i = 0; i < sizeof(c12_residual_words) / sizeof(c12_residual_words[0]); ++i)
-        if (wr(d, Z15_PROGRAM + C22_RESIDUAL_PC + (unsigned)i * 4, c12_residual_words[i]))
+    for (size_t i = 0; i < sizeof(c22_residual_words) / sizeof(c22_residual_words[0]); ++i)
+        if (wr(d, Z15_PROGRAM + C22_RESIDUAL_PC + (unsigned)i * 4, c22_residual_words[i]))
             return -1;
     return 0;
 }
@@ -88,7 +97,7 @@ static int c22_norm(c11b_z15 *d, unsigned gamma)
 static int c22_residual(c11b_z15 *d)
 {
     return dma(d, d->ring + C22_PROJ, C22_DELTA, C22_HIDDEN_BYTES, 0) ||
-           launch_resident_gpu(d, C22_RESIDUAL_PC, c12_residual_pc, C22_HIDDEN_SRAM) ||
+           launch_resident_gpu(d, C22_RESIDUAL_PC, c22_residual_pc, C22_GPU_PAGE) ||
            ready(d, Z15_GPU_DONE, Z15_GPU_BUSY);
 }
 
