@@ -61,6 +61,10 @@ typedef struct {
     int (*g11b_norm)(void *, const int32_t *, const uint8_t *, int32_t *, int8_t *, int32_t *);
     int (*g11b_softmax)(void *, const uint8_t *, int32_t *, unsigned, uint64_t *);
     int (*g11b_top)(void *, const int32_t *, unsigned[2]);
+    int (*p22_head)(void *, const c21_projection *, unsigned[2]);
+    int (*p22_q8)(void *, unsigned, const int32_t *, const void *, int8_t *, int32_t *);
+    int (*p22_attention)(void *, unsigned, unsigned, const int32_t *, const int32_t *,
+                         const int32_t *, const uint8_t *, int8_t *, int32_t *, uint8_t *);
 } c12_qwen_device;
 
 typedef struct {
@@ -88,6 +92,8 @@ int c12_qwen_capture_layer(qwen_reference *, unsigned, c12_qwen_capture *);
 int c16_qwen_capture_prefill(qwen_reference *, unsigned layer, c12_qwen_capture *, unsigned count);
 
 #ifdef YSYX_C11B_NATIVE
+/* Only token-only clients opt in. Diagnostic logit consumers retain full logits. */
+void c12_z15_p22_chat(c11b_z15 *, int token_only);
 int c12_z15_attach(qwen_reference *, c11b_z15 *, uint32_t layers);
 /* Only after a trusted deployment profile has identified the Turbo image. */
 int c16_z15_detect(const ysyx_hal_t *, valence_target *, int *turbo);

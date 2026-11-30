@@ -1169,6 +1169,12 @@ static int add_residual(qwen_reference *m, unsigned layer)
 static int q16_norm_input(qwen_reference *m, unsigned layer, const uint8_t *gamma,
                           activation *input, int capture)
 {
+    if (!capture && m->c12_device.p22_q8 && (m->c12_hardware_layers & (UINT32_C(1) << layer))) {
+        input->grouped = 1;
+        input->scale = 1;
+        return m->c12_device.p22_q8(m->c12_device.ctx, QWEN_HIDDEN, m->x, gamma,
+                                    input->a8, input->groups);
+    }
     const int pl = m->grouped_a8 && m->group == 64 && m->c12_device.g11b_norm &&
                    (m->c12_hardware_layers & (UINT32_C(1) << layer));
     if (pl) {
@@ -1232,8 +1238,16 @@ int c20_qwen_select(const qwen_reference *m, int suppress_stop, unsigned *id)
 static int emit_logits(qwen_reference *m, activation *input)
 {
     m->g11b_picks_valid = 0;
-    if (q16_norm_input(m, QWEN_LAYERS, m->rms, input, 0) ||
-        project_q16(m, &m->embedding, input, m->logits, QWEN_LAYERS))
+    if (q16_norm_input(m, QWEN_LAYERS, m->rms, input, 0))
+        return -1;
+    if (m->c12_device.p22_head && (m->c12_hardware_layers & (UINT32_C(1) << QWEN_LAYERS))) {
+        const c21_projection task = epilogue_job(&m->embedding, input);
+        if (m->c12_device.p22_head(m->c12_device.ctx, &task, m->g11b_picks))
+            return -1;
+        m->g11b_picks_valid = 1;
+        return 0;
+    }
+    if (project_q16(m, &m->embedding, input, m->logits, QWEN_LAYERS))
         return -1;
     if (m->c12_device.g11b_top && (m->c12_hardware_layers & (UINT32_C(1) << QWEN_LAYERS))) {
         if (m->c12_device.g11b_top(m->c12_device.ctx, m->logits, m->g11b_picks))
@@ -1262,32 +1276,55 @@ static const int32_t *process_q16(qwen_reference *m, unsigned token, int logits)
         if (project_parallel(m, &input, i, qkv, outputs, 3))
             return NULL;
         uint64_t begin = c18c_stamp(m->profile_enabled);
-        if (i == 0 && m->capture)
-            captured_qk(m->capture->before, m->q, m->k);
-        if (m->c12_device.rope && (m->c12_hardware_layers & (UINT32_C(1) << i))) {
-            if (m->c12_device.rope(m->c12_device.ctx, m->q, m->k, rope))
+        if (m->c12_device.p22_attention && (m->c12_hardware_layers & (UINT32_C(1) << i))) {
+            if (m->capture || m->vectors)
                 return NULL;
+            uint8_t *record = NULL;
+            if (m->c12_capture && m->c12_layer == i) {
+                record = m->c12_capture->cache;
+                m->c12_capture->cache_bytes = 272;
+            }
+            c12_qwen_capture *capture = prefill_capture(m, i, m->position);
+            if (capture) {
+                if (!record)
+                    record = capture->cache;
+                capture->cache_bytes = 272;
+            }
+            input.grouped = 1;
+            input.scale = 1;
+            if (m->c12_device.p22_attention(m->c12_device.ctx, i, m->position, m->q, m->k, m->v,
+                                            rope, input.a8, input.groups, record))
+                return NULL;
+            if (capture && record != capture->cache)
+                memcpy(capture->cache, record, 272);
         } else {
-            rotate(m->q, QWEN_HEADS, rope);
-            rotate(m->k, QWEN_KV_HEADS, rope);
+            if (i == 0 && m->capture)
+                captured_qk(m->capture->before, m->q, m->k);
+            if (m->c12_device.rope && (m->c12_hardware_layers & (UINT32_C(1) << i))) {
+                if (m->c12_device.rope(m->c12_device.ctx, m->q, m->k, rope))
+                    return NULL;
+            } else {
+                rotate(m->q, QWEN_HEADS, rope);
+                rotate(m->k, QWEN_KV_HEADS, rope);
+            }
+            if (i == 0 && m->capture) {
+                captured_qk(m->capture->after, m->q, m->k);
+                memcpy(m->capture->values, m->v, sizeof(m->v));
+            }
+            int32_t *keys = m->keys;
+            int32_t *values = m->values;
+            if (m->kv_bits) {
+                store_cache(m, i, 0);
+            } else {
+                keys += (size_t)i * m->context * KV_WIDTH;
+                values += (size_t)i * m->context * KV_WIDTH;
+                memcpy(keys + (size_t)m->position * KV_WIDTH, m->k, sizeof(m->k));
+                memcpy(values + (size_t)m->position * KV_WIDTH, m->v, sizeof(m->v));
+            }
+            if (g11b_attention(m, i, keys, values))
+                return NULL;
+            quantize_q16(m, &input, m->mix, QWEN_HIDDEN);
         }
-        if (i == 0 && m->capture) {
-            captured_qk(m->capture->after, m->q, m->k);
-            memcpy(m->capture->values, m->v, sizeof(m->v));
-        }
-        int32_t *keys = m->keys;
-        int32_t *values = m->values;
-        if (m->kv_bits) {
-            store_cache(m, i, 0);
-        } else {
-            keys += (size_t)i * m->context * KV_WIDTH;
-            values += (size_t)i * m->context * KV_WIDTH;
-            memcpy(keys + (size_t)m->position * KV_WIDTH, m->k, sizeof(m->k));
-            memcpy(values + (size_t)m->position * KV_WIDTH, m->v, sizeof(m->v));
-        }
-        if (g11b_attention(m, i, keys, values))
-            return NULL;
-        quantize_q16(m, &input, m->mix, QWEN_HIDDEN);
         c18c_add(&m->profile.attention_ns, begin);
         if (project_q16(m, &b->o, &input, m->norm, i))
             return NULL;
@@ -1305,10 +1342,17 @@ static const int32_t *process_q16(qwen_reference *m, unsigned token, int logits)
             memcpy(m->vectors->up, m->up, sizeof(m->up));
         }
         begin = c18c_stamp(m->profile_enabled);
-        swiglu(m->gate, m->up, m->exp);
-        if (i == 0 && m->vectors)
-            memcpy(m->vectors->swiglu, m->gate, sizeof(m->gate));
-        quantize_q16(m, &input, m->gate, QWEN_INTER);
+        if (!capture_norm && m->c12_device.p22_q8 && (m->c12_hardware_layers & (UINT32_C(1) << i))) {
+            input.grouped = 1;
+            input.scale = 1;
+            if (m->c12_device.p22_q8(m->c12_device.ctx, QWEN_INTER, m->gate, m->up, input.a8, input.groups))
+                return NULL;
+        } else {
+            swiglu(m->gate, m->up, m->exp);
+            if (i == 0 && m->vectors)
+                memcpy(m->vectors->swiglu, m->gate, sizeof(m->gate));
+            quantize_q16(m, &input, m->gate, QWEN_INTER);
+        }
         c18c_add(&m->profile.swiglu_ns, begin);
         if (project_q16(m, &b->down, &input, m->norm, i))
             return NULL;

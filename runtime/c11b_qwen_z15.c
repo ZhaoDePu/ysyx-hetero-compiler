@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "z15_p22.h"
 #include "c11b_qwen_z15_cmdq.h"
 #include "c18c_profile.h"
 
@@ -79,6 +80,8 @@ struct c11b_z15 {
     uint8_t *repack_buffer;
     uint32_t queue_base;
     unsigned capabilities;
+    int p22_link, p22_chat, p22_b, p22_tri_weights;
+    uint32_t p22_kv, p22_meta, transient_reserve;
     unsigned p21a_meta_count, p21a_meta_used;
     struct { unsigned weights, offset; } p21a_meta[2 * QWEN_LAYERS];
     z15_cmdq_plan *queue;
@@ -87,7 +90,7 @@ struct c11b_z15 {
     uint8_t config_known[P17_WEIGHT_CONFIG / 4 + 1];
 };
 
-static int queue_add(c11b_z15 *d, z15_cmdq_op op, uint32_t reg, uint32_t value)
+static int queue_open(c11b_z15 *d)
 {
     if (!d->queue) {
         d->queue = z15_cmdq_create();
@@ -95,8 +98,17 @@ static int queue_add(c11b_z15 *d, z15_cmdq_op op, uint32_t reg, uint32_t value)
             z15_cmdq_allow_p19(d->queue);
         if (d->queue && d->p21a)
             z15_cmdq_allow_p21a(d->queue);
+        if (d->queue && d->p22_link && z15_cmdq_allow_p22_link(d->queue, d->capabilities)) {
+            z15_cmdq_destroy(d->queue);
+            d->queue = NULL;
+        }
     }
-    if (!d->queue || z15_cmdq_add(d->queue, op, reg, value)) {
+    return d->queue ? 0 : -1;
+}
+
+static int queue_add(c11b_z15 *d, z15_cmdq_op op, uint32_t reg, uint32_t value)
+{
+    if (queue_open(d) || z15_cmdq_add(d->queue, op, reg, value)) {
         d->failed = 1;
         return -1;
     }
@@ -140,7 +152,7 @@ static int queue_flush(c11b_z15 *d)
     if (!d->queue_pending)
         return 0;
     const int keep = d->recording &&
-        !z15_cmdq_place_tail(d->queue, d->queue_base + C18_TRANSIENT_RESERVE, &d->cache_floor);
+        !z15_cmdq_place_tail(d->queue, d->queue_base + d->transient_reserve, &d->cache_floor);
     if (!keep && z15_cmdq_place_bounded(d->queue, d->queue_base, d->cache_floor)) {
         d->failed = 1;
         return -1;
@@ -1487,6 +1499,7 @@ static c11b_z15 *open_device(const ysyx_hal_t *hal, const uint8_t *image, size_t
     }
     const int mode = probe ? z15_cmdq_select_caps(hal, &d->capabilities) : 0;
     d->queue_base = d->ring + ring_bytes;
+    d->transient_reserve = C18_TRANSIENT_RESERVE;
     d->cache_floor = Z15_POOL_SIZE;
     if (mode < 0 || (mode && (d->queue_base > Z15_POOL_SIZE - 32u || !z15_cmdq_idle(hal)))) {
         if (error)
@@ -1613,7 +1626,51 @@ static int residual_q16(void *ctx, int32_t *hidden, const int32_t *delta)
 
 #include "c20_qwen_g11b.inc"
 #include "c21_p21a_z15.inc"
+static int p22_tri_wait(c11b_z15 *d, unsigned mask, const z15_p22_rect rect[3])
+{
+    if (queue_open(d) || z15_p22_tri(d->queue, d->capabilities, mask, rect))
+        return -1;
+    d->queue_pending = 1;
+    for (unsigned i = 0; i < 3; ++i)
+        if (mask & (1u << i)) {
+            d->dma_bytes += (uint64_t)rect[i].bytes * rect[i].rows;
+            ++d->dma_moves;
+        }
+    return 0;
+}
+
 #include "c21b_p21a_pipeline.inc"
+#include "c22_p22b_attention.inc"
+
+static int p22_q8(void *opaque, unsigned n, const int32_t *x, const void *y,
+                  int8_t *a8, int32_t *scales)
+{
+    c11b_z15 *d = opaque;
+    enum { X = 0xc8000, Y = 0xcd000, A8 = 0xd2000, SCALE = 0xd4000 };
+    const uint32_t staging = d->ring + 0x10000, result = d->ring + 0x20000;
+    const unsigned scale_bytes = n / 16, dma_scale_bytes = (scale_bytes + 31u) & ~31u;
+    uint8_t scale_wire[320];
+    if (host_write(d, staging, x, n * 4u) || host_write(d, staging + n * 4u, y, n * 4u) ||
+        dma(d, staging, X, n * 4u, 0) || dma(d, staging + n * 4u, Y, n * 4u, 0) ||
+        queue_open(d) || z15_p22_q8(d->queue, d->capabilities, n == QWEN_HIDDEN ? Z15_P22_RMS : Z15_P22_SWIGLU,
+                                   n, X, Y, A8, SCALE))
+        return -1;
+    d->queue_pending = 1;
+    memset(d->config_known + Z15_EW_A / 4, 0, (Z15_EW_FLAGS - Z15_EW_A) / 4 + 1);
+    if (dma(d, result, A8, n, 1) || dma(d, result + n, SCALE, dma_scale_bytes, 1) ||
+        host_read(d, result, a8, n) || host_read(d, result + n, scale_wire, dma_scale_bytes))
+        return -1;
+    for (unsigned i = 0; i < scale_bytes; i += 4)
+        scales[i / 4] = (int32_t)p22_read_word(scale_wire + i);
+    return 0;
+}
+
+void c12_z15_p22_chat(c11b_z15 *d, int token_only)
+{
+    if (d)
+        d->p22_chat = !!token_only;
+}
+
 
 int c12_z15_attach(qwen_reference *m, c11b_z15 *d, uint32_t layers)
 {
@@ -1671,8 +1728,30 @@ int c12_z15_attach(qwen_reference *m, c11b_z15 *d, uint32_t layers)
         const char *pipeline = getenv("YSYX_P21A_PIPELINE");
         const int fast = d->cmdq && (!pipeline || strcmp(pipeline, "0")) && !getenv("YSYX_P21A_SERIAL");
         ops.epilogue = fast ? p21b_project : p21a_project_serial;
-        if (fast)
+        if (fast) {
             ops.epilogue_pair = p21b_pair;
+            d->p22_link = !!(d->capabilities & Z15_CAP_P22_LINK);
+            if (d->p22_link && d->cache_floor > Z15_POOL_SIZE - CMDQ_POOL_TAIL_GUARD)
+                d->cache_floor = Z15_POOL_SIZE - CMDQ_POOL_TAIL_GUARD;
+            if (d->p22_chat && (d->capabilities & Z15_CAP_P22_TOP1))
+                ops.p22_head = p21b_head;
+            const char *phase22b = getenv("YSYX_P22_B");
+            const unsigned p22b_caps = Z15_CAP_P22_LINK | Z15_CAP_P22_TOP1 | Z15_CAP_P22_Q8 |
+                                      Z15_CAP_P22_TRI | Z15_CAP_P22_GQA;
+            if (d->p22_chat && (!phase22b || strcmp(phase22b, "0")) &&
+                (d->capabilities & p22b_caps) == p22b_caps) {
+                if (p22_b_pool(d))
+                    return -1;
+                ops.p22_attention = p22_attention;
+                ops.rope = NULL;
+                ops.residual = NULL;
+                const char *tri = getenv("YSYX_P22_TRI_WEIGHTS");
+                d->p22_tri_weights = tri && !strcmp(tri, "1");
+            }
+            const char *q8 = getenv("YSYX_P22_Q8");
+            if ((d->p22_b || (q8 && !strcmp(q8, "1"))) && (d->capabilities & Z15_CAP_P22_Q8))
+                ops.p22_q8 = p22_q8;
+        }
         ops.project_parallel = NULL;
         ops.project_rows = NULL;
     }

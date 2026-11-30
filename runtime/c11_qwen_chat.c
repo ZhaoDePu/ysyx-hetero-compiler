@@ -605,6 +605,7 @@ static int native_start(session *chat, const options *o)
         fputs(target == VALENCE_P17
               ? "Valence P17: packed W4/INT8 TC projections and Q16 nonlinearities.\n"
               : "Valence C12: NPU projections, GPU RoPE/residual and host Q16 nonlinearities.\n", stderr);
+        c12_z15_p22_chat(chat->device, !o->logits_path && strcmp(o->mode, "verify"));
         return c12_z15_attach(chat->model, chat->device, (UINT32_C(1) << (QWEN_LAYERS + 1)) - 1);
     }
     return qwen_reference_native(chat->model, c11b_z15_ops(chat->device));

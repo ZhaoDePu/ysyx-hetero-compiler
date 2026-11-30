@@ -22,7 +22,9 @@ struct z15_cmdq_plan {
     const uint8_t *image, *loaded_image;
     size_t image_bytes, loaded_bytes, first;
     uint32_t ddr_end;
-    int placed, uploaded, p19, p21a;
+    int placed, uploaded, p19, p21a, linked, sealed, tri;
+    const ysyx_hal_t *linked_owner;
+    const void *linked_owner_ctx;
 };
 
 static int writable(uint32_t reg, uint32_t value)
@@ -55,6 +57,49 @@ int z15_cmdq_validate(uint64_t word)
     default:
         return 4;
     }
+}
+
+int z15_cmdq_allow_p22_link(z15_cmdq_plan *plan, uint32_t caps)
+{
+    const unsigned required = Z15_CAP_CMDQ | Z15_CAP_P22_LINK;
+    if (!plan || plan->count || plan->placed || (caps & required) != required)
+        return -1;
+    plan->linked = 1;
+    return 0;
+}
+
+int z15_cmdq_allow_p22_tri(z15_cmdq_plan *plan, uint32_t caps)
+{
+    const unsigned required = Z15_CAP_CMDQ | Z15_CAP_P22_TRI;
+    if (!plan || plan->placed || plan->sealed || (caps & required) != required)
+        return -1;
+    plan->tri = 1;
+    return 0;
+}
+
+static int tri_word(z15_cmdq_op op, unsigned reg, unsigned value)
+{
+    if ((reg & 3u) || reg < 0x300u || reg > 0x3d0u)
+        return 0;
+    if (reg < 0x3c0u) {
+        const unsigned field = (reg - 0x300u) & 63u;
+        return op == CMDQ_WRITE ? field <= 0x18u :
+               (op == CMDQ_ZERO || op == CMDQ_ONE) && field <= 0x38u;
+    }
+    if (op == CMDQ_WRITE)
+        return reg == 0x3c0u && (value & 7u) && !(value & ~0x77u) &&
+               !((value >> 4) & ~(value & 7u));
+    return op == CMDQ_ZERO || op == CMDQ_ONE;
+}
+
+int z15_cmdq_encode_link(uint32_t address, uint32_t count, uint64_t *word)
+{
+    const uint64_t end = (uint64_t)address + (uint64_t)count * 8u;
+    if (!word || (address & 7u) || address < Z15_POOL_BASE || !count ||
+        count > CMDQ_LIMIT || end > (uint64_t)Z15_POOL_BASE + Z15_POOL_SIZE)
+        return -1;
+    *word = (uint64_t)CMDQ_LINK << 60 | (uint64_t)count << 40 | address;
+    return 0;
 }
 
 static unsigned hardware_capabilities(const ysyx_hal_t *hal)
@@ -145,7 +190,7 @@ void z15_cmdq_reset(z15_cmdq_plan *plan)
 {
     const z15_cmdq_plan storage = {
         .bytes = plan->bytes, .capacity = plan->capacity,
-        .batches = plan->batches, .batch_capacity = plan->batch_capacity, .p19 = plan->p19, .p21a = plan->p21a
+        .batches = plan->batches, .batch_capacity = plan->batch_capacity, .p19 = plan->p19, .p21a = plan->p21a, .linked = plan->linked, .tri = plan->tri
     };
     *plan = storage;
 }
@@ -157,6 +202,12 @@ void z15_cmdq_destroy(z15_cmdq_plan *plan)
         free(plan->batches);
         free(plan);
     }
+}
+
+static void store_word(uint8_t *dst, uint64_t word)
+{
+    for (unsigned i = 0; i < 8; ++i)
+        dst[i] = (uint8_t)(word >> (i * 8u));
 }
 
 static int append(z15_cmdq_plan *plan, uint64_t word)
@@ -172,13 +223,11 @@ static int append(z15_cmdq_plan *plan, uint64_t word)
         plan->bytes = bytes;
         plan->capacity = capacity;
     }
-    uint8_t *dst = plan->bytes + plan->count++ * 8u;
-    for (unsigned i = 0; i < 8; ++i)
-        dst[i] = (uint8_t)(word >> (i * 8u));
+    store_word(plan->bytes + plan->count++ * 8u, word);
     return 0;
 }
 
-static int seal(z15_cmdq_plan *plan)
+static int seal(z15_cmdq_plan *plan, int fence)
 {
     if (plan->count == plan->first)
         return 0;
@@ -190,7 +239,9 @@ static int seal(z15_cmdq_plan *plan)
         plan->batches = batches;
         plan->batch_capacity = capacity;
     }
-    if (append(plan, (uint64_t)CMDQ_IDLE << 60) || append(plan, (uint64_t)CMDQ_END << 60))
+    if ((!plan->linked || fence) && append(plan, (uint64_t)CMDQ_IDLE << 60))
+        return -1;
+    if (append(plan, (uint64_t)CMDQ_END << 60))
         return -1;
     plan->batches[plan->batch_count++] = (batch_t){
         .first = plan->first, .count = plan->count - plan->first,
@@ -200,23 +251,49 @@ static int seal(z15_cmdq_plan *plan)
     return 0;
 }
 
+int z15_cmdq_next_link_segment(z15_cmdq_plan *plan)
+{
+    if (!plan || !plan->linked || plan->placed || plan->sealed || plan->count == plan->first)
+        return -1;
+    return seal(plan, 0);
+}
+
+static int finish_plan(z15_cmdq_plan *plan)
+{
+    if (plan->sealed)
+        return 0;
+    if (plan->linked && plan->count - plan->first == CMDQ_LIMIT - 1u && seal(plan, 0))
+        return -1;
+    if (plan->linked && plan->batch_count && plan->count == plan->first) {
+        if (append(plan, (uint64_t)CMDQ_IDLE << 60) || seal(plan, 0))
+            return -1;
+    } else if (seal(plan, 1)) {
+        return -1;
+    }
+    plan->sealed = plan->linked;
+    return 0;
+}
+
 int z15_cmdq_add(z15_cmdq_plan *plan, z15_cmdq_op op, uint32_t reg, uint32_t value)
 {
-    if (plan->placed || reg > UINT16_MAX || (unsigned)op >= CMDQ_END)
+    if (plan->placed || plan->sealed || reg > UINT16_MAX || (unsigned)op >= CMDQ_END || op == CMDQ_LINK)
         return -1;
+    const unsigned reserve = plan->linked ? 1u : 2u;
     const uint64_t word = (uint64_t)op << 60 | (uint64_t)reg << 32 | value;
-    if ((z15_cmdq_validate(word) && !(plan->p19 && p19_word(op, reg, value)) &&
+    if ((z15_cmdq_validate(word) && !(plan->tri && tri_word(op, reg, value)) && !(plan->p19 && p19_word(op, reg, value)) &&
          !(plan->p21a && op == CMDQ_WRITE && !(reg & 3u) && reg >= Z15_GS_DOT_STRIDE && reg <= Z15_GS_WINDOW)) ||
-        (plan->count - plan->first == CMDQ_LIMIT - 2u && seal(plan)))
+        (plan->count - plan->first == CMDQ_LIMIT - reserve && seal(plan, 0)))
         return -1;
     return append(plan, word);
 }
 
 int z15_cmdq_image(z15_cmdq_plan *plan, const uint8_t *image, size_t size)
 {
-    if (plan->placed || !size || size > Z15_PROGRAM_BYTES || (size & 3u))
+    if (plan->placed || plan->sealed || !image || !size || size > Z15_PROGRAM_BYTES || (size & 3u))
         return -1;
-    if (plan->image && seal(plan))
+    if (plan->linked && (plan->image || plan->batch_count))
+        return plan->image && size == plan->image_bytes && !memcmp(image, plan->image, size) ? 0 : -1;
+    if (plan->image && seal(plan, 1))
         return -1;
     plan->image = image;
     plan->image_bytes = size;
@@ -235,7 +312,12 @@ unsigned z15_cmdq_count(const z15_cmdq_plan *plan)
 
 int z15_cmdq_place_bounded(z15_cmdq_plan *plan, uint32_t base, uint32_t limit)
 {
-    if (plan->placed || base > limit || limit > Z15_POOL_SIZE || seal(plan))
+    const unsigned pool_end = Z15_POOL_SIZE - (plan->linked ? CMDQ_POOL_TAIL_GUARD : 0);
+    if (plan->placed || base > limit || limit > pool_end || finish_plan(plan) ||
+        (plan->linked && (!plan->batch_count || plan->batch_count - 1u > CMDQ_LINK_LIMIT)))
+        return -1;
+    /* The fetcher can read a full aligned beat at either segment edge. */
+    if (plan->linked && (base & 31u))
         return -1;
     uint64_t cursor = ((uint64_t)base + 31u) & ~UINT64_C(31);
     if (cursor > limit)
@@ -248,6 +330,14 @@ int z15_cmdq_place_bounded(z15_cmdq_plan *plan, uint32_t base, uint32_t limit)
         batch->offset = (uint32_t)cursor;
         cursor = end;
     }
+    if (plan->linked)
+        for (size_t i = 1; i < plan->batch_count; ++i) {
+            const batch_t *prev = plan->batches + i - 1, *next = plan->batches + i;
+            uint64_t link;
+            if (z15_cmdq_encode_link(Z15_POOL_BASE + next->offset, (uint32_t)next->count, &link))
+                return -1;
+            store_word(plan->bytes + (prev->first + prev->count - 1u) * 8u, link);
+        }
     plan->ddr_end = (uint32_t)cursor;
     plan->placed = 1;
     return 0;
@@ -255,12 +345,13 @@ int z15_cmdq_place_bounded(z15_cmdq_plan *plan, uint32_t base, uint32_t limit)
 
 int z15_cmdq_place(z15_cmdq_plan *plan, uint32_t base)
 {
-    return z15_cmdq_place_bounded(plan, base, Z15_POOL_SIZE);
+    return z15_cmdq_place_bounded(plan, base, Z15_POOL_SIZE -
+                                  (plan->linked ? CMDQ_POOL_TAIL_GUARD : 0));
 }
 
 int z15_cmdq_place_tail(z15_cmdq_plan *plan, uint32_t low, uint32_t *upper)
 {
-    if (seal(plan) || low > *upper || (*upper & 31u))
+    if (plan->placed || low > *upper || (*upper & 31u) || finish_plan(plan))
         return -1;
     size_t bytes = 0;
     for (size_t i = 0; i < plan->batch_count; ++i)
@@ -340,7 +431,7 @@ static int upload_image(z15_cmdq_plan *plan, const batch_t *b, const ysyx_hal_t 
     return 0;
 }
 
-static int submit(const ysyx_hal_t *hal, const batch_t *b, z15_cmdq_stats *s)
+static int submit(const ysyx_hal_t *hal, const batch_t *b, uint32_t retired, int tri, z15_cmdq_stats *s)
 {
     uint32_t lo, hi;
     if (wr(hal, s, CMDQ_BASE_LO, Z15_POOL_BASE + b->offset) ||
@@ -355,10 +446,12 @@ static int submit(const ysyx_hal_t *hal, const batch_t *b, z15_cmdq_stats *s)
     const int completed = rd(hal, s, CMDQ_COMPLETED, &s->completed);
     if (start || wait || queue_error || legacy_error || completed ||
         !(s->status & CMDQ_DONE) || (s->status & CMDQ_ERROR) ||
-        s->code || s->legacy_error || s->completed != b->count) {
+        s->code || s->legacy_error || s->completed != retired) {
         uint32_t ignored;
         if (!wr(hal, s, CMDQ_CTRL, CMDQ_CLEAR)) {
             (void)wait_clear(hal, s, CMDQ_STATUS, CMDQ_BUSY, &ignored);
+            if (tri)
+                (void)wait_clear(hal, s, 0x3c0u, 7u, &ignored);
             (void)wait_clear(hal, s, Z15_STATUS,
                              Z15_NPU_BUSY | Z15_GPU_BUSY | Z15_DMA_BUSY, &ignored);
         }
@@ -376,6 +469,11 @@ int z15_cmdq_run(z15_cmdq_plan *plan, const ysyx_hal_t *hal, z15_cmdq_stats *s)
 {
     memset(s, 0, sizeof(*s));
     s->ddr_end = plan->ddr_end;
+    const unsigned required = Z15_CAP_CMDQ | (plan->linked ? Z15_CAP_P22_LINK : 0u) |
+                              (plan->tri ? Z15_CAP_P22_TRI : 0u);
+    if ((plan->linked || plan->tri) && ((plan->linked_owner && (plan->linked_owner != hal || plan->linked_owner_ctx != hal->ctx)) ||
+                         (hardware_capabilities(hal) & required) != required))
+        return -1;
     if (!plan->placed || rd(hal, s, CMDQ_STATUS, &s->status) ||
         (s->status & (CMDQ_BUSY | CMDQ_ERROR)))
         return -1;
@@ -389,10 +487,17 @@ int z15_cmdq_run(z15_cmdq_plan *plan, const ysyx_hal_t *hal, z15_cmdq_stats *s)
             s->upload_bytes += length;
         }
         plan->uploaded = 1;
+        if (plan->linked) {
+            plan->linked_owner = hal;
+            plan->linked_owner_ctx = hal->ctx;
+        }
     }
+    if (plan->linked)
+        return upload_image(plan, plan->batches, hal, s) ||
+               submit(hal, plan->batches, (uint32_t)plan->count, plan->tri, s) ? -1 : 0;
     for (size_t i = 0; i < plan->batch_count; ++i) {
         const batch_t *b = plan->batches + i;
-        if (upload_image(plan, b, hal, s) || submit(hal, b, s))
+        if (upload_image(plan, b, hal, s) || submit(hal, b, (uint32_t)b->count, plan->tri, s))
             return -1;
     }
     return 0;

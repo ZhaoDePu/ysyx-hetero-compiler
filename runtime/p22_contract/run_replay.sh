@@ -17,7 +17,7 @@ python3 runtime/p22_contract/instrument.py "$root/runtime" "$scratch/model"
 "${low[@]}" gcc -std=c99 -O3 -Wall -Wextra -Werror \
     -c runtime/p22_contract/p22_vc.c -o "$scratch/model/p22.o"
 "${low[@]}" gcc "$scratch/model/"{ref,p22}.o \
-    "$scratch/native/"{c11b_qwen_chat,c11_qwen_bpe,c11b_qwen_ops,c11b_qwen_z15,z15_cmdq,hal_linux_uio,z15_dualhp,hal_reference_c6}.o \
+    "$scratch/native/"{c11b_qwen_chat,c11_qwen_bpe,c11b_qwen_ops,c11b_qwen_z15,z15_p22,z15_cmdq,hal_linux_uio,z15_dualhp,hal_reference_c6}.o \
     -lm -o "$scratch/model/p22"
 echo 'prompt,compared,matched,passes' >"$scratch/logs/prompts.csv"
 for key in p1 p2 p3 fib short; do

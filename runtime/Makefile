@@ -86,7 +86,7 @@ $(OUT)/c11b_rope_words.h: ../tools/c11b_emit_rope.py ../hetero_compiler/c11_qwen
 	cd .. && python3 -B -m tools.c11b_emit_rope > "$@.tmp"
 	mv -f -- "$@.tmp" "$@"
 
-$(OUT)/c11b_qwen_z15.o: c11b_qwen_z15.c c20_qwen_g11b.inc c21_p21a_z15.inc c21b_p21a_pipeline.inc gpu/c20_g11b_layout.h gpu/c20_g11b_words.h c11b_qwen_z15_cmdq.h z15_cmdq.h c11b_qwen_ops.h c12_qwen_ref.h $(OUT)/c11b_rope_words.h
+$(OUT)/c11b_qwen_z15.o: c11b_qwen_z15.c c20_qwen_g11b.inc c21_p21a_z15.inc c21b_p21a_pipeline.inc c22_p22b_attention.inc gpu/c20_g11b_layout.h gpu/c20_g11b_words.h c11b_qwen_z15_cmdq.h z15_cmdq.h z15_p22.h c11b_qwen_ops.h c12_qwen_ref.h $(OUT)/c11b_rope_words.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) -I"$(OUT)" -c "$<" -o "$@"
 
 $(OUT)/c11b_qwen_ref.o: c11_qwen_ref.c c11_qwen_ref.h c12_qwen_ref.h c12_qwen_cache.h c21_qwen_p21a.inc p21a_epilogue.h c11b_reference.inc c11b_qwen_ops.h | $(OUT)
@@ -95,7 +95,7 @@ $(OUT)/c11b_qwen_ref.o: c11_qwen_ref.c c11_qwen_ref.h c12_qwen_ref.h c12_qwen_ca
 $(OUT)/c11b_qwen_chat.o: c11_qwen_chat.c c11b_qwen_z15_cmdq.h z15_cmdq.h hal_reference_c6.h z15_exec_option.h c11_qwen_ref.h c12_qwen_ref.h c11_qwen_bpe.h c11b_qwen_ops.h | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) -DYSYX_C11B_NATIVE -c "$<" -o "$@"
 
-$(OUT)/z15_qwen25_chat: $(addprefix $(OUT)/,c11b_qwen_chat.o c11b_qwen_ref.o c11_qwen_bpe.o c11b_qwen_ops.o c11b_qwen_z15.o z15_cmdq.o hal_linux_uio.o z15_dualhp.o hal_reference_c6.o)
+$(OUT)/z15_qwen25_chat: $(addprefix $(OUT)/,c11b_qwen_chat.o c11b_qwen_ref.o c11_qwen_bpe.o c11b_qwen_ops.o c11b_qwen_z15.o z15_p22.o z15_cmdq.o hal_linux_uio.o z15_dualhp.o hal_reference_c6.o)
 	$(CC) $(LDFLAGS) $^ $(LDLIBS) -o "$@"
 
 .PHONY: c12-check
@@ -106,14 +106,14 @@ c12-check: $(OUT)/test-c12-cache $(OUT)/test-c12-turbo
 $(OUT)/test-c12-cache: tests/c12_qwen_cache.c c12_qwen_cache.h | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) -I. "$<" $(LDFLAGS) $(LDLIBS) -o "$@"
 
-$(OUT)/test-c12-turbo: tests/c12_qwen_turbo.c $(addprefix $(OUT)/,c11b_qwen_ref.o c11b_qwen_ops.o c11b_qwen_z15.o z15_cmdq.o z15_dualhp.o)
+$(OUT)/test-c12-turbo: tests/c12_qwen_turbo.c $(addprefix $(OUT)/,c11b_qwen_ref.o c11b_qwen_ops.o c11b_qwen_z15.o z15_p22.o z15_cmdq.o z15_dualhp.o)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) -DYSYX_C11B_NATIVE -I. $^ $(LDFLAGS) $(LDLIBS) -o "$@"
 
 .PHONY: c14-check
 c14-check: $(OUT)/test-c14-projection
 	"$(OUT)/test-c14-projection"
 
-$(OUT)/test-c14-projection: tests/c14_p17_projection.c $(addprefix $(OUT)/,c11b_qwen_ref.o c11b_qwen_ops.o c11b_qwen_z15.o z15_cmdq.o z15_dualhp.o)
+$(OUT)/test-c14-projection: tests/c14_p17_projection.c $(addprefix $(OUT)/,c11b_qwen_ref.o c11b_qwen_ops.o c11b_qwen_z15.o z15_p22.o z15_cmdq.o z15_dualhp.o)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) -I. $^ $(LDFLAGS) $(LDLIBS) -o "$@"
 
 $(OUT)/ysyx_rt.o $(OUT)/z15_cmdq.o $(OUT)/hal_reference_c6.o $(OUT)/hal_linux_uio.o: z15_cmdq.h
@@ -203,3 +203,12 @@ c19-check: $(OUT)/test-c19-dualhp
 
 $(OUT)/test-c19-dualhp: tests/c19_dualhp.c ysyx_rt.c $(OUT)/z15_dualhp.o $(OUT)/z15_cmdq.o z15_exec_option.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) -I. $(LDFLAGS) $(filter-out %.h ysyx_rt.c,$^) -Wl,--wrap=clock_gettime $(LDLIBS) -o "$@"
+
+$(OUT)/z15_p22.o: z15_p22.h z15_cmdq.h
+
+.PHONY: c22-check
+c22-check: $(OUT)/test-c22-p22
+	"$<"
+
+$(OUT)/test-c22-p22: tests/c22_p22_unit.c $(OUT)/z15_cmdq.o $(OUT)/z15_p22.o
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) -I. $(LDFLAGS) $^ $(LDLIBS) -o "$@"

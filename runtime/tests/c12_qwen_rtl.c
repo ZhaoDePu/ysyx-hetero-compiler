@@ -20,9 +20,21 @@ static unsigned greedy(const int32_t *scores)
     return best;
 }
 
+static int match_head(const qwen_reference *sim, const int32_t *want, const int32_t *got, int compact)
+{
+    if (!compact)
+        return !memcmp(want, got, QWEN_VOCAB * sizeof(*want));
+    const unsigned normal = greedy(want);
+    unsigned masked = 0, a, b;
+    for (unsigned i = 1; i < QWEN_VOCAB; ++i)
+        if (i != 151643 && i != 151645 && want[masked] < want[i])
+            masked = i;
+    return c20_qwen_select(sim, 0, &a) && c20_qwen_select(sim, 1, &b) && a == normal && b == masked;
+}
+
 static int replay_step(qwen_reference *gold, qwen_reference *sim, c11b_z15 *dev,
                        const ysyx_hal_t *hal, unsigned pos, unsigned id, unsigned layer, int is_decode,
-                       int check_head, unsigned *next)
+                       int check_head, int compact, unsigned *next)
 {
     c12_qwen_capture reference = {0}, observed = {0};
     ysyx_stats_t before, after;
@@ -45,7 +57,7 @@ static int replay_step(qwen_reference *gold, qwen_reference *sim, c11b_z15 *dev,
     if (memcmp(observed.hidden, reference.hidden, sizeof(reference.hidden)) ||
         observed.cache_bytes != reference.cache_bytes ||
         memcmp(observed.cache, reference.cache, reference.cache_bytes) ||
-        memcmp(want, got, QWEN_VOCAB * sizeof(*want))) {
+        !match_head(sim, want, got, compact)) {
         fprintf(stderr, "Tensor mismatch layer=%u pos=%u token=%u\n", layer, pos, id);
         return -1;
     }
@@ -53,7 +65,7 @@ static int replay_step(qwen_reference *gold, qwen_reference *sim, c11b_z15 *dev,
         return -1;
     if (hp_after.mode)
         z15_dualhp_report(stdout, is_decode ? "decode" : "prefill", &hp_before, &hp_after);
-    *next = greedy(got);
+    *next = greedy(compact ? want : got);
     unsigned picked;
     if (c20_qwen_select(sim, 0, &picked) && picked != *next) {
         fprintf(stderr, "G11B greedy differs: %u vs %u\n", picked, *next);
@@ -71,7 +83,7 @@ static int replay_step(qwen_reference *gold, qwen_reference *sim, c11b_z15 *dev,
            " host_writes=%" PRIu64 " arm_reads=%" PRIu64 " arm_writes=%" PRIu64
            " cmdq_batches=%" PRIu64 " cmdq_commands=%" PRIu64 " cmdq_cycles=%" PRIu64 " decode_upload_bytes=%" PRIu64 " tma_npu_overlap=%" PRIu64 "\n",
            layer, pos, id, *next, is_decode ? "decode" : "prefill", sizeof(reference.hidden),
-           reference.cache_bytes, QWEN_VOCAB * sizeof(*want), check_head,
+           reference.cache_bytes, compact ? (size_t)0 : QWEN_VOCAB * sizeof(*want), check_head,
            after.wall_ticks - before.wall_ticks, after.npu_ticks - before.npu_ticks,
            after.gpu_ticks - before.gpu_ticks, after.observed.dma_busy_ticks - before.observed.dma_busy_ticks,
            after.npu_gpu_overlap_ticks - before.npu_gpu_overlap_ticks,
@@ -109,17 +121,17 @@ static int replay_step(qwen_reference *gold, qwen_reference *sim, c11b_z15 *dev,
 }
 
 static int replay(qwen_reference *gold, qwen_reference *sim, c11b_z15 *dev,
-                  const ysyx_hal_t *hal, FILE *tokens, unsigned layer, unsigned decode, int check_head)
+                  const ysyx_hal_t *hal, FILE *tokens, unsigned layer, unsigned decode, int check_head, int compact)
 {
     unsigned pos = 0, id, next = 0;
     for (int n; (n = fscanf(tokens, "%u", &id)) != EOF; ++pos) {
-        if (n != 1 || replay_step(gold, sim, dev, hal, pos, id, layer, 0, check_head, &next))
+        if (n != 1 || replay_step(gold, sim, dev, hal, pos, id, layer, 0, check_head, compact, &next))
             return -1;
     }
     if (!pos || ferror(tokens))
         return -1;
     for (unsigned step = 0; step < decode; ++step) {
-        if (replay_step(gold, sim, dev, hal, pos + step, next, layer, 1, check_head, &next))
+        if (replay_step(gold, sim, dev, hal, pos + step, next, layer, 1, check_head, compact, &next))
             return -1;
     }
     printf("C12_RTL_PASS layer=%u prefill=%u decode=%u head_npu=%d\n",
@@ -161,12 +173,14 @@ int main(int argc, char **argv)
     size_t length;
     const uint8_t *image = qwen_reference_image(rtl, &length);
     dev = c11b_z15_open_target(&hal, image, length, target, &error);
-    uint32_t mask = UINT32_C(1) << layer;
+    uint32_t mask = getenv("YSYX_C22_TEST_FULL") ? (UINT32_C(1) << QWEN_LAYERS) - 1u : UINT32_C(1) << layer;
     if (head)
         mask |= UINT32_C(1) << QWEN_LAYERS;
+    const int compact = head && getenv("YSYX_C22_TEST_TOP") != NULL;
+    c12_z15_p22_chat(dev, getenv("YSYX_C22_TEST_TOP") != NULL);
     if (!dev || c12_z15_attach(rtl, dev, mask))
         goto done;
-    rc = replay(cpu, rtl, dev, &hal, ids, layer, decode, head) != 0;
+    rc = replay(cpu, rtl, dev, &hal, ids, layer, decode, head, compact) != 0;
 done:
     if (rc)
         fprintf(stderr, "C12 frozen replay failed: %s\n", error ? error : "check inputs and AXI log");

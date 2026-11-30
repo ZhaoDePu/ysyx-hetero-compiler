@@ -1,6 +1,7 @@
 import unittest
 
 from runtime.p22_contract import pool_plan as p
+from runtime.p22_contract import runtime_layout
 
 
 class P22ContractTests(unittest.TestCase):
@@ -25,6 +26,16 @@ class P22ContractTests(unittest.TestCase):
         self.assertEqual(self.spans["tail_guard"].size, 524288)
         self.assertEqual(self.spans["unallocated"].size, 311536)
         self.assertEqual(self.spans["tail_guard"].end, 512 << 20)
+
+    def test_real_link_layout_reserves_fetch_padding_without_p22l_headers(self):
+        spans = {x.name: x for x in runtime_layout.layout(516950656)}
+        self.assertNotIn("link_headers", spans)
+        self.assertEqual(spans["cmdq0"].offset, 0x1fcc1000)
+        self.assertEqual(spans["cmdq1"].size, 470688)
+        self.assertEqual(spans["unallocated"].size, 311648)
+        self.assertEqual(spans["guard"].size, 524288)
+        with self.assertRaises(ValueError):
+            runtime_layout.layout(516950656, 262145, 58834)
 
     def test_two_segments_fit_legacy_count_limit(self):
         self.assertEqual(self.walk(), [(self.c0, 262144), (self.c1, 58834)])
