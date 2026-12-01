@@ -72,14 +72,19 @@ int32_t p22_quant(const int32_t *x, int8_t *out, unsigned width)
     return step;
 }
 
-void p22_rms(const int32_t *x, const uint8_t *gamma_le, int32_t *out)
+void p22_rms_width(const int32_t *x, const uint8_t *gamma_le, unsigned width, int32_t *out)
 {
     uint64_t sq = 0;
-    for (unsigned i = 0; i < P22_HIDDEN; ++i)
+    for (unsigned i = 0; i < width; ++i)
         sq += (uint64_t)((int64_t)x[i] * x[i]);
-    const uint64_t root = isqrt(sq / P22_HIDDEN + EPS_Q32);
-    for (unsigned i = 0; i < P22_HIDDEN; ++i)
+    const uint64_t root = isqrt(sq / width + EPS_Q32);
+    for (unsigned i = 0; i < width; ++i)
         out[i] = clamp(rounded((int64_t)x[i] * s32(gamma_le + 4 * i), root));
+}
+
+void p22_rms(const int32_t *x, const uint8_t *gamma_le, int32_t *out)
+{
+    p22_rms_width(x, gamma_le, P22_HIDDEN, out);
 }
 
 static uint32_t exp_neg(const uint8_t *table, uint32_t x)
@@ -101,23 +106,34 @@ void p22_swiglu(int32_t *gate, const int32_t *up, unsigned width, const uint8_t 
     }
 }
 
-void p22_rotate(int32_t *x, unsigned heads, const uint8_t *cos_sin_le)
+void p22_rotate_width(int32_t *x, unsigned heads, unsigned dim, const uint8_t *cos_sin_le)
 {
-    for (unsigned h = 0; h < heads; ++h, x += P22_GROUP)
-        for (unsigned i = 0; i < P22_GROUP / 2; ++i) {
-            const int32_t u = x[i], v = x[i + 32];
+    const unsigned half = dim / 2;
+    for (unsigned h = 0; h < heads; ++h, x += dim)
+        for (unsigned i = 0; i < half; ++i) {
+            const int32_t u = x[i], v = x[i + half];
             const int64_t c = s32(cos_sin_le + 8 * i), s = s32(cos_sin_le + 8 * i + 4);
             x[i] = clamp(rounded(c * u - s * v, Q16));
-            x[i + 32] = clamp(rounded(s * u + c * v, Q16));
+            x[i + half] = clamp(rounded(s * u + c * v, Q16));
         }
+}
+
+void p22_rotate(int32_t *x, unsigned heads, const uint8_t *cos_sin_le)
+{
+    p22_rotate_width(x, heads, P22_GROUP, cos_sin_le);
+}
+
+void p22_pack_kv8_width(const int32_t *x, unsigned dim, uint8_t *record)
+{
+    const int32_t step = scale(x, dim);
+    for (unsigned i = 0; i < dim; ++i)
+        record[i] = (uint8_t)code(x[i], step);
+    put32(record + dim, (uint32_t)step);
 }
 
 void p22_pack_kv8(const int32_t *x, uint8_t *record)
 {
-    const int32_t step = scale(x, P22_GROUP);
-    for (unsigned i = 0; i < P22_GROUP; ++i)
-        record[i] = (uint8_t)code(x[i], step);
-    put32(record + P22_GROUP, (uint32_t)step);
+    p22_pack_kv8_width(x, P22_GROUP, record);
 }
 
 static int signed_byte(uint8_t x)
@@ -125,44 +141,54 @@ static int signed_byte(uint8_t x)
     return (int)(x ^ 128u) - 128;
 }
 
-int p22_gqa(const int32_t *q, const uint8_t *cache, unsigned valid,
-            const uint8_t *exp_le, int32_t *out)
+int p22_gqa_width(const int32_t *q, const uint8_t *cache, unsigned valid,
+                  unsigned heads, unsigned dim, const uint8_t *exp_le, int32_t *out)
 {
-    if (!valid || valid > P22_CONTEXT)
+    if (!valid || valid > P22_CONTEXT ||
+        !((heads == P22_HEADS && dim == 64) || (heads == 12 && dim == 128)))
         return -1;
+    const unsigned record = dim + 4;
+    const unsigned token_stride = 2 * P22_KV_HEADS * record;
+    const unsigned divisor = dim == 128 ? 741455u : 8u * Q16;
     int32_t scores[P22_CONTEXT];
-    for (unsigned h = 0; h < P22_HEADS; ++h, q += P22_GROUP, out += P22_GROUP) {
-        const unsigned group = h / (P22_HEADS / P22_KV_HEADS);
+    for (unsigned h = 0; h < heads; ++h, q += dim, out += dim) {
+        const unsigned group = h / (heads / P22_KV_HEADS);
         int32_t max = -BOUND;
         for (unsigned start = 0; start < valid; start += P22_KV_TILE) {
             const unsigned end = valid - start > P22_KV_TILE ? start + P22_KV_TILE : valid;
             for (unsigned j = start; j < end; ++j) {
-                const uint8_t *k = cache + j * P22_CACHE_TOKEN + group * P22_CACHE_HEAD;
+                const uint8_t *k = cache + j * token_stride + group * record;
                 int64_t dot = 0;
-                for (unsigned d = 0; d < P22_GROUP; ++d)
+                for (unsigned d = 0; d < dim; ++d)
                     dot += (int64_t)q[d] * signed_byte(k[d]);
-                scores[j] = clamp(rounded(dot * u32(k + P22_GROUP), 8 * Q16));
+                scores[j] = clamp(rounded(dot * u32(k + dim), divisor));
                 if (max < scores[j])
                     max = scores[j];
             }
         }
         uint64_t total = 0;
-        int64_t mix[P22_GROUP] = {0};
+        int64_t mix[128] = {0};
         for (unsigned start = 0; start < valid; start += P22_KV_TILE) {
             const unsigned end = valid - start > P22_KV_TILE ? start + P22_KV_TILE : valid;
             for (unsigned j = start; j < end; ++j) {
-                const uint8_t *v = cache + j * P22_CACHE_TOKEN + (P22_KV_HEADS + group) * P22_CACHE_HEAD;
+                const uint8_t *v = cache + j * token_stride + (P22_KV_HEADS + group) * record;
                 const uint32_t coeff = exp_neg(exp_le, (uint32_t)(max - scores[j]));
-                const int64_t gain = (int64_t)coeff * u32(v + P22_GROUP);
+                const int64_t gain = (int64_t)coeff * u32(v + dim);
                 total += coeff;
-                for (unsigned d = 0; d < P22_GROUP; ++d)
+                for (unsigned d = 0; d < dim; ++d)
                     mix[d] += (int64_t)signed_byte(v[d]) * gain;
             }
         }
-        for (unsigned d = 0; d < P22_GROUP; ++d)
+        for (unsigned d = 0; d < dim; ++d)
             out[d] = clamp(rounded(mix[d], total));
     }
     return 0;
+}
+
+int p22_gqa(const int32_t *q, const uint8_t *cache, unsigned valid,
+            const uint8_t *exp_le, int32_t *out)
+{
+    return p22_gqa_width(q, cache, valid, P22_HEADS, P22_GROUP, exp_le, out);
 }
 
 void p22_top_init(p22_top *s)

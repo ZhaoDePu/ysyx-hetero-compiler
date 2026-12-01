@@ -82,6 +82,13 @@ $(OUT)/ysyx_qwen_chat: $(addprefix $(OUT)/,c11_qwen_chat.o c11_qwen_bpe.o c11_qw
 .PHONY: c11b-qwen
 c11b-qwen: $(OUT)/z15_qwen25_chat
 
+# Host-only Phase 23 software reference. Built separately from the board CLI.
+.PHONY: c23-qwen15b-reference
+c23-qwen15b-reference: $(OUT)/c23_qwen15b.so
+
+$(OUT)/c23_qwen15b.so: c23_qwen15b.c qwen_group_dot.h p21a_epilogue.h p22_contract/p22_vc.c p22_contract/p22_vc.h | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) -shared -fPIC c23_qwen15b.c p22_contract/p22_vc.c $(LDFLAGS) $(LDLIBS) -o "$@"
+
 $(OUT)/c11b_rope_words.h: ../tools/c11b_emit_rope.py ../hetero_compiler/c11_qwen_rope.py | $(OUT)
 	cd .. && python3 -B -m tools.c11b_emit_rope > "$@.tmp"
 	mv -f -- "$@.tmp" "$@"
@@ -89,7 +96,7 @@ $(OUT)/c11b_rope_words.h: ../tools/c11b_emit_rope.py ../hetero_compiler/c11_qwen
 $(OUT)/c11b_qwen_z15.o: c11b_qwen_z15.c c20_qwen_g11b.inc c21_p21a_z15.inc c21b_p21a_pipeline.inc c22_p22b_attention.inc c22_fused.inc gpu/c20_g11b_layout.h gpu/c20_g11b_words.h c11b_qwen_z15_cmdq.h z15_cmdq.h z15_p22.h c11b_qwen_ops.h c12_qwen_ref.h $(OUT)/c11b_rope_words.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) -I"$(OUT)" -c "$<" -o "$@"
 
-$(OUT)/c11b_qwen_ref.o: c11_qwen_ref.c c11_qwen_ref.h c12_qwen_ref.h c12_qwen_cache.h c21_qwen_p21a.inc p21a_epilogue.h c11b_reference.inc c11b_qwen_ops.h | $(OUT)
+$(OUT)/c11b_qwen_ref.o: c11_qwen_ref.c qwen_group_dot.h c11_qwen_ref.h c12_qwen_ref.h c12_qwen_cache.h c21_qwen_p21a.inc p21a_epilogue.h c11b_reference.inc c11b_qwen_ops.h | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) -DYSYX_C11B_NATIVE -c "$<" -o "$@"
 
 $(OUT)/c11b_qwen_chat.o: c11_qwen_chat.c c11b_qwen_z15_cmdq.h z15_cmdq.h hal_reference_c6.h z15_exec_option.h c11_qwen_ref.h c12_qwen_ref.h c11_qwen_bpe.h c11b_qwen_ops.h | $(OUT)

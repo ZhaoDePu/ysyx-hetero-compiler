@@ -21,10 +21,15 @@ void p22_top_init(p22_top *state);
 int p22_top_push(p22_top *state, unsigned first, const int32_t *q16, unsigned count);
 int p22_top_finish(const p22_top *state, unsigned masked, uint32_t *id, uint8_t *debug16);
 int32_t p22_quant(const int32_t *in, int8_t *out, unsigned width);
+void p22_rms_width(const int32_t *x, const uint8_t *gamma_le, unsigned width, int32_t *out);
 void p22_rms(const int32_t *x, const uint8_t *gamma_le, int32_t *out);
 void p22_swiglu(int32_t *gate, const int32_t *up, unsigned width, const uint8_t *exp_le);
+void p22_rotate_width(int32_t *x, unsigned heads, unsigned dim, const uint8_t *cos_sin_le);
 void p22_rotate(int32_t *x, unsigned heads, const uint8_t *cos_sin_le);
+void p22_pack_kv8_width(const int32_t *x, unsigned dim, uint8_t *record);
 void p22_pack_kv8(const int32_t *x, uint8_t *record);
+int p22_gqa_width(const int32_t *q, const uint8_t *cache, unsigned valid,
+                  unsigned heads, unsigned dim, const uint8_t *exp_le, int32_t *out);
 int p22_gqa(const int32_t *q, const uint8_t *cache, unsigned valid,
             const uint8_t *exp_le, int32_t *out);
 

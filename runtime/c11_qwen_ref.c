@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "qwen_group_dot.h"
 #include "c17_simd.h"
 #include "c18c_profile.h"
 #include "c11_qwen_ref.h"
@@ -308,11 +309,6 @@ void qwen_reference_close(qwen_reference *m)
     free(m);
 }
 
-static int nibble(uint8_t byte)
-{
-    return (int)((byte & 15u) ^ 8u) - 8;
-}
-
 typedef struct {
     int8_t a8[QWEN_INTER];
     int32_t scale;
@@ -373,56 +369,6 @@ static int64_t rescale_q24(int64_t value, int32_t scale_q16)
     const uint64_t scale = (uint32_t)scale_q16;
     const uint64_t result = (mag >> 24) * scale + (((mag & (Q24 - 1u)) * scale + Q24 / 2) >> 24);
     return value < 0 ? -(int64_t)result : (int64_t)result;
-}
-
-static int group_dot(const uint8_t *w, const int8_t *a, unsigned group,
-                     unsigned bits, int sum_a)
-{
-#if defined(__AVX2__)
-    __m256i mask = _mm256_set1_epi8(15);
-    __m256i offset = _mm256_set1_epi8(8);
-    __m256i one = _mm256_set1_epi16(1);
-    __m256i acc = _mm256_setzero_si256();
-    if (bits == 8) {
-        for (unsigned i = 0; i < group; i += 16) {
-            __m128i w8 = _mm_loadu_si128((const __m128i *)(const void *)(w + i));
-            __m128i a8 = _mm_loadu_si128((const __m128i *)(const void *)(a + i));
-            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_cvtepi8_epi16(w8),
-                                                        _mm256_cvtepi8_epi16(a8)));
-        }
-    } else {
-        for (unsigned i = 0; i < group / 2; i += 32) {
-            __m256i packed = _mm256_loadu_si256((const __m256i *)(const void *)(w + i));
-            __m256i lo = _mm256_xor_si256(_mm256_and_si256(packed, mask), offset);
-            __m256i hi = _mm256_xor_si256(_mm256_and_si256(_mm256_srli_epi16(packed, 4), mask), offset);
-            __m256i left = _mm256_unpacklo_epi8(lo, hi);
-            __m256i right = _mm256_unpackhi_epi8(lo, hi);
-            __m256i wl = _mm256_permute2x128_si256(left, right, 0x20);
-            __m256i wr = _mm256_permute2x128_si256(left, right, 0x31);
-            __m256i al = _mm256_loadu_si256((const __m256i *)(const void *)(a + 2 * i));
-            __m256i ar = _mm256_loadu_si256((const __m256i *)(const void *)(a + 2 * i + 32));
-            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(wl, al), one));
-            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(wr, ar), one));
-        }
-    }
-    int32_t lanes[8];
-    _mm256_storeu_si256((__m256i *)(void *)lanes, acc);
-    int dot = bits == 4 ? -8 * sum_a : 0;
-    for (unsigned i = 0; i < 8; ++i)
-        dot += lanes[i];
-    return dot;
-#else
-    int dot = 0;
-    (void)sum_a;
-    if (bits == 8) {
-        for (unsigned i = 0; i < group; ++i)
-            dot += ((int)(w[i] ^ 128u) - 128) * a[i];
-    } else {
-        for (unsigned i = 0; i < group / 2; ++i)
-            dot += nibble(w[i]) * a[2 * i] + nibble(w[i] >> 4) * a[2 * i + 1];
-    }
-    return dot;
-#endif
 }
 
 static int64_t round_even(int64_t value, uint64_t divisor)
@@ -539,7 +485,7 @@ static int linear_block16(const matrix *mat, const activation *input, int32_t *o
                     const uint8_t *w = (pass ? mat->fine : mat->packed) + index * 16 * row_bytes;
                     const unsigned coefficient = coeffs[(panel * groups + g) * passes + pass];
                     for (unsigned lane = 0; lane < 16; ++lane) {
-                        const int dot = group_dot(w + lane * row_bytes, x, mat->group, 4, sums[g]);
+                        const int dot = qwen_group_dot(w + lane * row_bytes, x, mat->group, 4, sums[g]);
                         accum[panel * 16 + lane] += (int32_t)round_even((int64_t)dot * coefficient, 256);
                     }
                 }
@@ -570,7 +516,7 @@ static void linear(const matrix *mat, const activation *input, int32_t *out)
             const uint8_t *weights = mat->packed + panel * stride;
             const uint8_t *scale = mat->scale + panel * 4;
             for (unsigned i = 0; i < rows; ++i) {
-                int dot = group_dot(weights + i * stride, input->a8 + g * mat->group,
+                int dot = qwen_group_dot(weights + i * stride, input->a8 + g * mat->group,
                                     mat->group, mat->bits, sums[g]);
                 int64_t value = (int64_t)dot * u32(scale + 4 * i);
                 acc[i] += input->grouped ? rescale_q24(value, input->groups[g]) : value;
@@ -595,7 +541,7 @@ static void embed(const matrix *mat, unsigned token, int32_t *out)
         const uint8_t *w = mat->packed + panel * stride;
         uint32_t scale = u32(mat->scale + panel * 4);
         for (unsigned j = 0; j < mat->group; ++j) {
-            int q = mat->bits == 4 ? nibble(w[j / 2] >> (4 * (j & 1u))) : (int)(w[j] ^ 128u) - 128;
+            int q = mat->bits == 4 ? qwen_signed_nibble(w[j / 2] >> (4 * (j & 1u))) : (int)(w[j] ^ 128u) - 128;
             out[g * mat->group + j] = bounded(rounded((int64_t)q * scale, 256));
         }
     }

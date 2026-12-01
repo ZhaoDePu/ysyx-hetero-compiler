@@ -64,7 +64,7 @@ static void p21a_projection(qwen_reference *m, const matrix *mat, const activati
                         weights += (panel * groups + g) * 16u * row_bytes;
                         const unsigned c = p21a_coefficient(gains[g], e, pass);
                         for (unsigned lane = 0; lane < 16; ++lane) {
-                            const int32_t dot = group_dot(weights + lane * row_bytes,
+                            const int32_t dot = qwen_group_dot(weights + lane * row_bytes,
                                 input->a8 + g * P21A_GROUP, P21A_GROUP, 4, sums[g]);
                             acc[lane] += p21a_block16_term(dot, c);
                         }
@@ -83,7 +83,7 @@ static void p21a_projection(qwen_reference *m, const matrix *mat, const activati
                 const uint8_t *weights = mat->packed + at * row_bytes;
                 const uint8_t *scales = mat->scale + at * 4u;
                 for (unsigned i = 0; i < width; ++i) {
-                    const int32_t dot = group_dot(weights + i * row_bytes,
+                    const int32_t dot = qwen_group_dot(weights + i * row_bytes,
                         input->a8 + g * P21A_GROUP, P21A_GROUP, mat->bits, sums[g]);
                     acc[i] += p21a_group_term(dot, u32(scales + i * 4u), (uint32_t)input->groups[g]);
                 }
