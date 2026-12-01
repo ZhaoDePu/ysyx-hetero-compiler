@@ -109,6 +109,13 @@ int main(int argc, char **argv)
     }
     free(cache);
     free(q);
+    q = (int32_t *)read_bytes(dir, "gqa-wide.q", 4 * H);
+    cache = read_bytes(dir, "gqa-wide.kv", 3 * KV);
+    if (p22_gqa_width(q, cache, 3, 12, D, lut, context))
+        return 1;
+    compare(dir, "gqa-wide.q16", context, sizeof(context));
+    free(cache);
+    free(q);
     free(lut);
     return 0;
 }

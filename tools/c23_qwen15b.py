@@ -106,6 +106,13 @@ class Official:
             norm = self.norm(x, prefix + "input_layernorm")
             q, k, v = (linear(norm, p).reshape(len(x), h, D) for p, h in
                        zip(PROJECTS[:3], (HEADS, KV_HEADS, KV_HEADS), strict=True))
+            if stats is not None:
+                def pair_peak(data):
+                    a, b = np.split(data, 2, axis=-1)
+                    return np.sqrt(np.square(a) + np.square(b)).max(axis=0)
+
+                stats[f"rope/k/{idx}"] = pair_peak(k)
+                stats[f"rope/q/{idx}"] = pair_peak(q).reshape(KV_HEADS, HEADS // KV_HEADS, D // 2).max(axis=1)
             mix = attention(idx, rope(q), rope(k), v)
             x += linear(mix, PROJECTS[3])
             norm = self.norm(x, prefix + "post_attention_layernorm")

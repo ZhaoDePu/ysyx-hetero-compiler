@@ -70,7 +70,7 @@ def gqa(q, cache, valid):
         vec = q[head * D:(head + 1) * D]
         keys = cache[group][:valid]
         vals = cache[2 + group][:valid]
-        scores = [bounded(rounded(sum(a*b for a, b in zip(vec, k[:-1])) * k[-1], 741455))
+        scores = [rounded(sum(a*b for a, b in zip(vec, k[:-1])) * k[-1], 741455)
                   for k in keys]
         peak = max(scores)
         coeff = [exp_neg(peak - score) for score in scores]
@@ -91,6 +91,9 @@ def generate():
     for n in (896, 1536, 2048):
         src = sample(n, LIMIT)
         gamma = sample(n, 2 * Q16)
+        if n == 1536:
+            # Exercise both signs and a true RMS square sum wider than 64 bits.
+            src[:5] = [-(1 << 31), (1 << 31) - 1, 1 << 30, -(1 << 30), -(1 << 31)]
         denom = isqrt(sum(v * v for v in src) // n + 4295)
         y = [bounded(rounded(x * g, denom)) for x, g in zip(src, gamma)]
         a, scale = quantize(y)
@@ -125,6 +128,17 @@ def generate():
     cache = tuple(tuple(struct.unpack("<128bI", t) for t in plane) for plane in zip(*records))
     for n in (32, 480, 481, 2048):
         yield f"gqa-{n}.q16", words(gqa(rq, cache, n))
+
+    # All three logits exceed the old residual clamp and have distinct scores.
+    # A clamp before subtraction would average all value records instead.
+    big_q = [v for _ in range(12) for v in (72 * Q16, *([0] * 127))]
+    keys = [(x, *([0] * 127), 3 * Q16) for x in (122, 125, 127)]
+    values = [(x, *([0] * 127), Q16) for x in (1, 4, 8)]
+    wide = (keys, keys, values, values)
+    yield "gqa-wide.q", words(big_q)
+    yield "gqa-wide.kv", b"".join(struct.pack("<128bI", *rec) for row in zip(*wide) for rec in row)
+    yield "gqa-wide.q16", words(gqa(big_q, wide, 3))
+
 
 
 def main():

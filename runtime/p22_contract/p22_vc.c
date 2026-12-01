@@ -74,10 +74,15 @@ int32_t p22_quant(const int32_t *x, int8_t *out, unsigned width)
 
 void p22_rms_width(const int32_t *x, const uint8_t *gamma_le, unsigned width, int32_t *out)
 {
-    uint64_t sq = 0;
-    for (unsigned i = 0; i < width; ++i)
-        sq += (uint64_t)((int64_t)x[i] * x[i]);
-    const uint64_t root = isqrt(sq / width + EPS_Q32);
+    /* Exact floor(sum(x*x)/width) without overflowing 64 bits. The
+       Phase 23 residual consumes all signed Q16.16; older paths are a subset. */
+    uint64_t quotient = 0, remainder = 0;
+    for (unsigned i = 0; i < width; ++i) {
+        const uint64_t sq = (uint64_t)((int64_t)x[i] * x[i]);
+        quotient += sq / width;
+        remainder += sq % width;
+    }
+    const uint64_t root = isqrt(quotient + remainder / width + EPS_Q32);
     for (unsigned i = 0; i < width; ++i)
         out[i] = clamp(rounded((int64_t)x[i] * s32(gamma_le + 4 * i), root));
 }
@@ -149,11 +154,12 @@ int p22_gqa_width(const int32_t *q, const uint8_t *cache, unsigned valid,
         return -1;
     const unsigned record = dim + 4;
     const unsigned token_stride = 2 * P22_KV_HEADS * record;
-    const unsigned divisor = dim == 128 ? 741455u : 8u * Q16;
-    int32_t scores[P22_CONTEXT];
+    const int wide = dim == 128;
+    const unsigned divisor = wide ? 741455u : 8u * Q16;
+    int64_t scores[P22_CONTEXT];
     for (unsigned h = 0; h < heads; ++h, q += dim, out += dim) {
         const unsigned group = h / (heads / P22_KV_HEADS);
-        int32_t max = -BOUND;
+        int64_t max = INT64_MIN;
         for (unsigned start = 0; start < valid; start += P22_KV_TILE) {
             const unsigned end = valid - start > P22_KV_TILE ? start + P22_KV_TILE : valid;
             for (unsigned j = start; j < end; ++j) {
@@ -161,7 +167,8 @@ int p22_gqa_width(const int32_t *q, const uint8_t *cache, unsigned valid,
                 int64_t dot = 0;
                 for (unsigned d = 0; d < dim; ++d)
                     dot += (int64_t)q[d] * signed_byte(k[d]);
-                scores[j] = clamp(rounded(dot * u32(k + dim), divisor));
+                const int64_t score = rounded(dot * u32(k + dim), divisor);
+                scores[j] = wide ? score : clamp(score);
                 if (max < scores[j])
                     max = scores[j];
             }
@@ -172,7 +179,8 @@ int p22_gqa_width(const int32_t *q, const uint8_t *cache, unsigned valid,
             const unsigned end = valid - start > P22_KV_TILE ? start + P22_KV_TILE : valid;
             for (unsigned j = start; j < end; ++j) {
                 const uint8_t *v = cache + j * token_stride + (P22_KV_HEADS + group) * record;
-                const uint32_t coeff = exp_neg(exp_le, (uint32_t)(max - scores[j]));
+                const uint64_t delta = (uint64_t)(max - scores[j]);
+                const uint32_t coeff = delta < 16u * Q16 ? exp_neg(exp_le, (uint32_t)delta) : 0;
                 const int64_t gain = (int64_t)coeff * u32(v + dim);
                 total += coeff;
                 for (unsigned d = 0; d < dim; ++d)

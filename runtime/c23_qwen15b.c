@@ -166,7 +166,12 @@ static void a8(activation *a, const int32_t *src, unsigned n)
     }
 }
 
-static void project(const mat *w, const activation *a, int32_t *out)
+static int32_t full_q16(int64_t x)
+{
+    return x < INT32_MIN ? INT32_MIN : x > INT32_MAX ? INT32_MAX : (int32_t)x;
+}
+
+static void project(const mat *w, const activation *a, int32_t *out, int residual_delta)
 {
     const unsigned stride = P22_GROUP * w->bits / 8;
     for (unsigned first = 0; first < w->rows; first += P22_MAX_TILE) {
@@ -185,7 +190,8 @@ static void project(const mat *w, const activation *a, int32_t *out)
         }
         for (unsigned i = 0; i < count; ++i) {
             const unsigned row = first + i;
-            out[row] = p21a_clamp(acc[i] + (w->bias ? s32(w->bias + 4u * row) : 0));
+            const int64_t value = acc[i] + (w->bias ? s32(w->bias + 4u * row) : 0);
+            out[row] = residual_delta ? full_q16(value) : p21a_clamp(value);
         }
     }
 }
@@ -208,7 +214,7 @@ static void embed(const mat *w, unsigned token, int32_t *out)
 static void residual(int32_t *x, const int32_t *y)
 {
     for (unsigned j = 0; j < HIDDEN; ++j)
-        x[j] = p21a_clamp((int64_t)x[j] + y[j]);
+        x[j] = full_q16((int64_t)x[j] + y[j]);
 }
 
 int q15_step(model *m, unsigned token, int32_t *logits)
@@ -223,9 +229,9 @@ int q15_step(model *m, unsigned token, int32_t *logits)
         const layer *b = &m->layers[i];
         p22_rms_width(m->x, b->rms_in, HIDDEN, m->norm);
         a8(&a, m->norm, HIDDEN);
-        project(&b->q, &a, m->q);
-        project(&b->k, &a, m->k);
-        project(&b->v, &a, m->v);
+        project(&b->q, &a, m->q, 0);
+        project(&b->k, &a, m->k, 0);
+        project(&b->v, &a, m->v, 0);
         p22_rotate_width(m->q, HEADS, DIM, rope);
         p22_rotate_width(m->k, 2, DIM, rope);
         uint8_t *cache = m->cache + (size_t)i * P22_CONTEXT * STRIDE;
@@ -237,22 +243,22 @@ int q15_step(model *m, unsigned token, int32_t *logits)
         if (p22_gqa_width(m->q, cache, pos + 1, HEADS, DIM, m->exp, m->mix))
             return -1;
         a8(&a, m->mix, HIDDEN);
-        project(&b->o, &a, m->norm);
+        project(&b->o, &a, m->norm, 1);
         residual(m->x, m->norm);
         p22_rms_width(m->x, b->rms_ffn, HIDDEN, m->norm);
         a8(&a, m->norm, HIDDEN);
-        project(&b->gate, &a, m->gate);
-        project(&b->up, &a, m->up);
+        project(&b->gate, &a, m->gate, 0);
+        project(&b->up, &a, m->up, 0);
         p22_swiglu(m->gate, m->up, INTER / 2, m->exp);
         p22_swiglu(m->gate + INTER / 2, m->up + INTER / 2, INTER / 2, m->exp);
         a8(&a, m->gate, INTER);
-        project(&b->down, &a, m->norm);
+        project(&b->down, &a, m->norm, 1);
         residual(m->x, m->norm);
     }
     if (logits) {
         p22_rms_width(m->x, m->final_rms, HIDDEN, m->norm);
         a8(&a, m->norm, HIDDEN);
-        project(&m->tied, &a, logits);
+        project(&m->tied, &a, logits, 0);
     }
     ++m->position;
     return 0;
