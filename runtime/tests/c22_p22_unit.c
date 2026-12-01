@@ -127,9 +127,41 @@ static void check_patch(void)
     z15_cmdq_destroy(cold);
 }
 
+static void check_deferred_epilogue(void)
+{
+    const z15_p22_shard good = {0x4000, 0x6000, 0x8000, 0xa000, 0, 256, 1, 1024, 1024, 0};
+    struct test_plan {
+        mock state;
+        z15_cmdq_plan *queue;
+        z15_p22_rank rank;
+    } sync = {.state.caps = 0x7fff}, deferred = {.state.caps = 0x7fff};
+    sync.queue = z15_cmdq_create();
+    deferred.queue = z15_cmdq_create();
+    assert(sync.queue && deferred.queue);
+    assert(!z15_p22_rank_init(&sync.rank, 8, 0));
+    assert(!z15_p22_rank_init(&deferred.rank, 8, 0));
+    assert(!z15_p22_top1(sync.queue, 0x7fff, &sync.rank, 0, &good));
+    assert(z15_p22_top1_begin(deferred.queue, 0x3ff, &deferred.rank, 0, &good));
+    assert(!z15_cmdq_count(deferred.queue) && !deferred.rank.next);
+    assert(!z15_p22_top1_begin(deferred.queue, 0x7fff, &deferred.rank, 0, &good));
+    assert(sync.rank.next == deferred.rank.next);
+    assert(z15_cmdq_count(sync.queue) == z15_cmdq_count(deferred.queue) + 1);
+    assert(!z15_cmdq_add(deferred.queue, CMDQ_ONE, Z15_STATUS, Z15_NPU_DONE));
+    assert(!z15_cmdq_place_bounded(sync.queue, 0, sizeof(sync.state.ddr)));
+    assert(!z15_cmdq_place_bounded(deferred.queue, 0, sizeof(deferred.state.ddr)));
+    ysyx_hal_t sync_hal = hal_for(&sync.state), deferred_hal = hal_for(&deferred.state);
+    z15_cmdq_stats stats;
+    assert(!z15_cmdq_run(sync.queue, &sync_hal, &stats));
+    assert(!z15_cmdq_run(deferred.queue, &deferred_hal, &stats));
+    assert(!memcmp(sync.state.ddr, deferred.state.ddr, sizeof(sync.state.ddr)));
+    z15_cmdq_destroy(sync.queue);
+    z15_cmdq_destroy(deferred.queue);
+}
+
 int main(void)
 {
     check_patch();
+    check_deferred_epilogue();
     uint64_t link;
     assert(!z15_cmdq_encode_link(0x40000008, 262144, &link) && link == UINT64_C(0x8400000040000008));
     assert(z15_cmdq_encode_link(0x3ffffff8, 1, &link));

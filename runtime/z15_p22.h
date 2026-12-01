@@ -18,8 +18,13 @@ typedef struct {
 int z15_p22_rank_init(z15_p22_rank *rank, unsigned words, unsigned mask_stop);
 int z15_p22_top1(z15_cmdq_plan *plan, unsigned caps, z15_p22_rank *rank,
                unsigned first, const z15_p22_shard *shard);
+/* *_begin leaves the op in flight. Fence NPU_DONE before reusing its SRAM. */
+int z15_p22_top1_begin(z15_cmdq_plan *plan, unsigned caps, z15_p22_rank *rank,
+                 unsigned first, const z15_p22_shard *t);
 int z15_p22_q8(z15_cmdq_plan *plan, unsigned caps, z15_p22_q8_op op, unsigned n,
               uint32_t x, uint32_t y, uint32_t a8, uint32_t scale);
+int z15_p22_q8_begin(z15_cmdq_plan *plan, unsigned caps, z15_p22_q8_op op, unsigned n,
+               uint32_t x, uint32_t y, uint32_t a8, uint32_t scale);
 
 /* To be wired only after Phase 22B capability negotiation. P22B supplies a
  * validated backend with its own discovered ABI before either hook exists. */
@@ -53,6 +58,8 @@ int z15_p22_tri(z15_cmdq_plan *, unsigned caps, unsigned mask, const z15_p22_rec
 int z15_p22_rope_kv(z15_cmdq_plan *, unsigned caps, unsigned input, unsigned coefficients,
                     unsigned rotated, unsigned record);
 int z15_p22_g64(z15_cmdq_plan *, unsigned caps, unsigned n, unsigned x, unsigned a8, unsigned scale);
+int z15_p22_g64_begin(z15_cmdq_plan *p, unsigned caps, unsigned n, unsigned x,
+                unsigned a8, unsigned scale);
 
 typedef struct {
     unsigned valid, first, values;

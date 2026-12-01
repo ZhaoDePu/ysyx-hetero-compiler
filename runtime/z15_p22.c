@@ -22,7 +22,7 @@ static int overlap(sram_span a, sram_span b)
     return a.at < b.at + b.bytes && b.at < a.at + a.bytes;
 }
 
-static int emit(z15_cmdq_plan *plan, const reg_word *words, unsigned n)
+static int emit(z15_cmdq_plan *plan, const reg_word *words, unsigned n, int wait)
 {
     if (z15_cmdq_add(plan, CMDQ_ZERO, Z15_STATUS, Z15_NPU_BUSY))
         return -1;
@@ -30,7 +30,7 @@ static int emit(z15_cmdq_plan *plan, const reg_word *words, unsigned n)
         if (z15_cmdq_add(plan, CMDQ_WRITE, words[i].reg, words[i].value))
             return -1;
     return z15_cmdq_add(plan, CMDQ_WRITE, Z15_CTRL, Z15_START_EW) ||
-           z15_cmdq_add(plan, CMDQ_ONE, Z15_STATUS, Z15_NPU_DONE) ? -1 : 0;
+           (wait && z15_cmdq_add(plan, CMDQ_ONE, Z15_STATUS, Z15_NPU_DONE)) ? -1 : 0;
 }
 
 int z15_p22_rank_init(z15_p22_rank *rank, unsigned words, unsigned mask_stop)
@@ -41,8 +41,8 @@ int z15_p22_rank_init(z15_p22_rank *rank, unsigned words, unsigned mask_stop)
     return 0;
 }
 
-int z15_p22_top1(z15_cmdq_plan *plan, unsigned caps, z15_p22_rank *rank,
-               unsigned first, const z15_p22_shard *t)
+static int top1(z15_cmdq_plan *plan, unsigned caps, z15_p22_rank *rank,
+                 unsigned first, const z15_p22_shard *t, int wait)
 {
     const unsigned need = Z15_CAP_CMDQ | Z15_CAP_P21A_EPILOGUE | Z15_CAP_P22_TOP1;
     if ((caps & need) != need || !plan || !rank || !t || first != rank->next ||
@@ -79,14 +79,26 @@ int z15_p22_top1(z15_cmdq_plan *plan, unsigned caps, z15_p22_rank *rank,
         {Z15_GS_POST_BASE, t->has_bias ? t->bias : 0}, {Z15_GS_WINDOW, 0}
     };
     z15_cmdq_allow_p21a(plan);
-    if (emit(plan, config, sizeof(config) / sizeof(*config)))
+    if (emit(plan, config, sizeof(config) / sizeof(*config), wait))
         return -1;
     rank->next += t->channels;
     return 0;
 }
 
-int z15_p22_q8(z15_cmdq_plan *plan, unsigned caps, z15_p22_q8_op op, unsigned n,
-              uint32_t x, uint32_t y, uint32_t a8, uint32_t scale)
+
+int z15_p22_top1(z15_cmdq_plan *plan, unsigned caps, z15_p22_rank *rank,
+                 unsigned first, const z15_p22_shard *t)
+{
+    return top1(plan, caps, rank, first, t, 1);
+}
+
+int z15_p22_top1_begin(z15_cmdq_plan *plan, unsigned caps, z15_p22_rank *rank,
+                 unsigned first, const z15_p22_shard *t)
+{
+    return top1(plan, caps, rank, first, t, 0);
+}
+static int q8(z15_cmdq_plan *plan, unsigned caps, z15_p22_q8_op op, unsigned n,
+               uint32_t x, uint32_t y, uint32_t a8, uint32_t scale, int wait)
 {
     const unsigned need = Z15_CAP_CMDQ | Z15_CAP_P22_Q8;
     if (!plan || (caps & need) != need ||
@@ -104,9 +116,21 @@ int z15_p22_q8(z15_cmdq_plan *plan, unsigned caps, z15_p22_q8_op op, unsigned n,
         {Z15_EW_A, x}, {Z15_EW_B, y}, {Z15_EW_C, a8}, {Z15_EW_D, scale}, {Z15_EW_LENGTH, n},
         {Z15_EW_FLAGS, op == Z15_P22_RMS ? 0x000fu : 0x010fu}
     };
-    return emit(plan, config, sizeof(config) / sizeof(*config));
+    return emit(plan, config, sizeof(config) / sizeof(*config), wait);
 }
 
+
+int z15_p22_q8(z15_cmdq_plan *plan, unsigned caps, z15_p22_q8_op op, unsigned n,
+               uint32_t x, uint32_t y, uint32_t a8, uint32_t scale)
+{
+    return q8(plan, caps, op, n, x, y, a8, scale, 1);
+}
+
+int z15_p22_q8_begin(z15_cmdq_plan *plan, unsigned caps, z15_p22_q8_op op, unsigned n,
+               uint32_t x, uint32_t y, uint32_t a8, uint32_t scale)
+{
+    return q8(plan, caps, op, n, x, y, a8, scale, 0);
+}
 int z15_p22_route_weights(const z15_p22_extensions *ops, const z15_p22_tma_job *s,
                           const uint16_t weight[3])
 {
@@ -147,13 +171,13 @@ int z15_p22_route_weights(const z15_p22_extensions *ops, const z15_p22_tma_job *
 }
 
 static int ext_ew(z15_cmdq_plan *p, unsigned a, unsigned b, unsigned c, unsigned d,
-                  unsigned n, unsigned channels, unsigned flags)
+                  unsigned n, unsigned channels, unsigned flags, int wait)
 {
     const reg_word w[] = {
         {Z15_EW_A, a}, {Z15_EW_B, b}, {Z15_EW_C, c}, {Z15_EW_D, d}, {Z15_EW_LENGTH, n},
         {Z15_EW_CHANNELS, channels}, {Z15_EW_FLAGS, flags}
     };
-    return emit(p, w, sizeof(w) / sizeof(*w));
+    return emit(p, w, sizeof(w) / sizeof(*w), wait);
 }
 
 int z15_p22_rope_kv(z15_cmdq_plan *p, unsigned caps, unsigned a, unsigned b,
@@ -167,11 +191,11 @@ int z15_p22_rope_kv(z15_cmdq_plan *p, unsigned caps, unsigned a, unsigned b,
         for (unsigned j = 0; j < i; ++j)
             if (overlap(s[i], s[j]))
                 return -1;
-    return ext_ew(p, a, b, q, record, 0, 0, 0x020f);
+    return ext_ew(p, a, b, q, record, 0, 0, 0x020f, 1);
 }
 
-int z15_p22_g64(z15_cmdq_plan *p, unsigned caps, unsigned n, unsigned x,
-                 unsigned a8, unsigned scale)
+static int g64(z15_cmdq_plan *p, unsigned caps, unsigned n, unsigned x,
+                unsigned a8, unsigned scale, int wait)
 {
     const unsigned need = Z15_CAP_CMDQ | Z15_CAP_P22_GQA | Z15_CAP_P22_Q8;
     if (!p || (caps & need) != need || !n || n > 4864 || (n & 63u) || ((a8 | scale) & 31u))
@@ -179,16 +203,28 @@ int z15_p22_g64(z15_cmdq_plan *p, unsigned caps, unsigned n, unsigned x,
     const sram_span s[] = {{x, n * 4u}, {a8, n}, {scale, (n / 16u + 31u) & ~31u}};
     if (!same_half(s, 3) || overlap(s[0], s[1]) || overlap(s[0], s[2]) || overlap(s[1], s[2]))
         return -1;
-    return ext_ew(p, x, 0, a8, scale, n, 0, 0x060f);
+    return ext_ew(p, x, 0, a8, scale, n, 0, 0x060f, wait);
 }
 
+
+int z15_p22_g64(z15_cmdq_plan *p, unsigned caps, unsigned n, unsigned x,
+                unsigned a8, unsigned scale)
+{
+    return g64(p, caps, n, x, a8, scale, 1);
+}
+
+int z15_p22_g64_begin(z15_cmdq_plan *p, unsigned caps, unsigned n, unsigned x,
+                unsigned a8, unsigned scale)
+{
+    return g64(p, caps, n, x, a8, scale, 0);
+}
 int z15_p22_gqa_begin(z15_cmdq_plan *p, unsigned caps, z15_p22_attention *s, unsigned q,
                       unsigned valid, unsigned head)
 {
     const unsigned need = Z15_CAP_CMDQ | Z15_CAP_P22_GQA;
     const sram_span span[] = {{q, 256}};
     if (!p || !s || s->valid || (caps & need) != need || !valid || valid > Z15_P22_CONTEXT ||
-        head >= 14 || !same_half(span, 1) || ext_ew(p, q, 0, 0, 0, valid, head, 0x030f))
+        head >= 14 || !same_half(span, 1) || ext_ew(p, q, 0, 0, 0, valid, head, 0x030f, 1))
         return -1;
     *s = (z15_p22_attention){valid, 0, 0};
     return 0;
@@ -205,7 +241,7 @@ int z15_p22_gqa_tile(z15_cmdq_plan *p, unsigned caps, z15_p22_attention *s,
     const sram_span span[] = {{kv, n * Z15_P22_KV_RECORD}, {result, 256}};
     if (n != (remaining < Z15_P22_KV_TILE ? remaining : Z15_P22_KV_TILE) ||
         !same_half(span, 2) || overlap(span[0], span[1]) ||
-        ext_ew(p, kv, first, result, 0, n, 0, values ? 0x0c0f : 0x040f))
+        ext_ew(p, kv, first, result, 0, n, 0, values ? 0x0c0f : 0x040f, 1))
         return -1;
     s->first += n;
     if (s->first == s->valid) {

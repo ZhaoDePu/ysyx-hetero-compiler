@@ -126,7 +126,7 @@ static uint32_t p22_read_word(const uint8_t *p)
            (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
-static int p21b_epilogue(c11b_z15 *d, p21b_tile t, z15_p22_rank *rank)
+static int p21b_epilogue(c11b_z15 *d, p21b_tile t, z15_p22_rank *rank, int defer_rank)
 {
     const p21b_matrix *m = t.mat;
     if (rank) {
@@ -134,7 +134,8 @@ static int p21b_epilogue(c11b_z15 *d, p21b_tile t, z15_p22_rank *rank)
             t.half + P21B_DOT, t.half + P21B_SCALE, t.half + P21B_OUT,
             t.half + m->k, t.half + P21B_POST, t.width, m->groups, t.width * 4u, t.scales * 4u, m->bias
         };
-        if (queue_open(d) || z15_p22_top1(d->queue, d->capabilities, rank, t.first, &shard))
+        if (queue_open(d) ||
+            (defer_rank ? z15_p22_top1_begin : z15_p22_top1)(d->queue, d->capabilities, rank, t.first, &shard))
             return -1;
         d->queue_pending = 1;
         memset(d->config_known + Z15_EW_A / 4, 0, (Z15_EW_FLAGS - Z15_EW_A) / 4 + 1);
@@ -151,15 +152,22 @@ static int p21b_epilogue(c11b_z15 *d, p21b_tile t, z15_p22_rank *rank)
     return config(d, regs, sizeof(regs) / sizeof(regs[0])) || action(d, Z15_START_EW);
 }
 
+enum {
+    P21B_A8_IN_HALF0 = 1u,
+    P21B_FIRST_WEIGHT_READY = 2u,
+    P21B_PIPELINE_RANK = 4u,
+    P21B_KEEP_FIRST_BLOCK = 8u
+};
+
 static int p21b_plan(c11b_z15 *d, const p21b_matrix *m, unsigned count, z15_p22_rank *rank,
-                     int a8_in_half0)
+                     unsigned flags)
 {
     const unsigned tiles = (m->n + m->cols - 1) / m->cols * count;
     const unsigned activation_bytes = m->k + 320;
     const unsigned tma_idle = Z15_TMA_BUSY | Z15_TMA_FAULT;
-    if ((!a8_in_half0 && dma(d, d->ring, 0, activation_bytes, 0)) ||
+    if ((!(flags & P21B_A8_IN_HALF0) && dma(d, d->ring, 0, activation_bytes, 0)) ||
         (tiles > 1 && dma(d, d->ring, Z15_HALF_BYTES, activation_bytes, 0)) ||
-        p21b_weights(d, p21b_at(m, count, 0), 0) ||
+        (!(flags & P21B_FIRST_WEIGHT_READY) && p21b_weights(d, p21b_at(m, count, 0), 0)) ||
         p21b_metadata(d, p21b_at(m, count, 0)))
         return -1;
     for (unsigned i = 0; i < tiles; ++i) {
@@ -187,7 +195,7 @@ static int p21b_plan(c11b_z15 *d, const p21b_matrix *m, unsigned count, z15_p22_
                 if (!g && !plane && overlap && p21b_weights(d, next, 0))
                     return -1;
             }
-        if (ready(d, Z15_NPU_DONE, Z15_NPU_BUSY) || p21b_epilogue(d, t, rank) ||
+        if (ready(d, Z15_NPU_DONE, Z15_NPU_BUSY) || p21b_epilogue(d, t, rank, overlap && (flags & P21B_PIPELINE_RANK)) ||
             (overlap && p21b_metadata(d, next)) || ready(d, Z15_NPU_DONE, Z15_NPU_BUSY) ||
             (more && !overlap && (p21b_weights(d, next, 0) || p21b_metadata(d, next))))
             return -1;
@@ -196,7 +204,7 @@ static int p21b_plan(c11b_z15 *d, const p21b_matrix *m, unsigned count, z15_p22_
             return -1;
     }
     if (m->block)
-        for (unsigned j = 0; j < count; ++j)
+        for (unsigned j = !!(flags & P21B_KEEP_FIRST_BLOCK); j < count; ++j)
             if (dma(d, m[j].result, j * Z15_HALF_BYTES + P21B_OUT, m[j].n * 4u, 1))
                 return -1;
     return 0;
