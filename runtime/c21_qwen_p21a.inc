@@ -4,13 +4,12 @@
 
 int c21_qwen_compatible(const qwen_reference *m)
 {
-    return m && m->block16 == 4 && m->kv_bits == 8 && m->grouped_a8 && m->group == P21A_GROUP;
+    return m && (m->block16 == 4 || m->c23) && m->kv_bits == 8 && m->grouped_a8 && m->group == P21A_GROUP;
 }
 
 int c21_qwen_enable(qwen_reference *m, int export_logits)
 {
-    if (!m || m->position || m->c12_hardware_layers || m->block16 != 4 ||
-        m->kv_bits != 8 || !m->grouped_a8 || m->group != P21A_GROUP)
+    if (!c21_qwen_compatible(m) || m->position || m->c12_hardware_layers)
         return -1;
     m->p21a_enabled = 1;
     m->p21a_export_logits = !!export_logits;

@@ -126,13 +126,24 @@ def observe(source, gpu_step=2, gpu_divisor=3, *, p17=False, p19a=False, p20a=Fa
 
 def c22_timing(source):
     source = substitute(source, "    unsigned transactions=0;",
-                        "    unsigned transactions=0;\n    uint32_t c22_mark=0;")
-    return substitute(source, "            const bool dma=r->", """            const uint32_t marker=r->z15_bd_axi_shell__DOT__implementation__DOT__scratch;
+                        "    unsigned transactions=0;\n    uint32_t c22_mark=0;\n"
+                        "    uint64_t p22_dma_busy=0,p22_dma_compute=0;")
+    return substitute(source, "            const bool dma=r->", """            const bool mover=r->z15_bd_axi_shell__DOT__implementation__DOT__dma_busy ||
+                r->z15_bd_axi_shell__DOT__implementation__DOT__tma_operation_busy ||
+                r->z15_bd_axi_shell__DOT__implementation__DOT__tri_busy;
+            p22_dma_busy+=mover;
+            p22_dma_compute+=mover && (r->z15_bd_axi_shell__DOT__implementation__DOT__npu_busy ||
+                                      r->z15_bd_axi_shell__DOT__implementation__DOT__gpu_busy);
+            const uint32_t marker=r->z15_bd_axi_shell__DOT__implementation__DOT__scratch;
             if (marker != c22_mark && (marker & 0xffff0000u) == 0xc22b0000u)
-                std::fprintf(stderr, "C22_MARK stage=%u tick=%llu hp3_read=%llu hp3_write=%llu gpu=%llu\\n",
+                std::fprintf(stderr, "C22_MARK stage=%u tick=%llu hp3_read=%llu hp3_write=%llu gpu=%llu "
+                                     "tc=%llu vc=%llu dma_busy=%llu overlap=%llu bus_bytes=%llu\\n",
                              marker & 0xffffu, (unsigned long long)tick_count,
                              (unsigned long long)hp3_read_bytes, (unsigned long long)hp3_write_bytes,
-                             (unsigned long long)c2_gpu_clock);
+                             (unsigned long long)c2_gpu_clock, (unsigned long long)c4_tc_busy,
+                             (unsigned long long)c4_vc_busy, (unsigned long long)p22_dma_busy,
+                             (unsigned long long)p22_dma_compute,
+                             (unsigned long long)(ddr_read_bytes + ddr_write_bytes));
             c22_mark=marker;
             const bool dma=r->""")
 

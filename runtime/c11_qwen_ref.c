@@ -36,7 +36,7 @@ struct qwen_reference {
     const uint8_t *image, *rms, *rope, *exp, *kv_scale;
     size_t bytes, layout;
     unsigned context, position, group, protection, kv_bits, grouped_a8, kv4_outliers;
-    int block16, profile_enabled;
+    int block16, c23, profile_enabled;
     c18c_qwen_profile profile;
     uint8_t *packed_kv;
     c12_qwen_device c12_device;
@@ -156,9 +156,14 @@ static int read_layout(qwen_reference *m)
                  !memcmp(m->image, residual_magic, sizeof(residual_magic)) ? 3 :
                  !memcmp(m->image, panel_magic, sizeof(panel_magic)) ? 2 :
                  !memcmp(m->image, block16_magic, sizeof(block16_magic));
-    const int mixed = m->block16 || !memcmp(m->image, mixed_magic, sizeof(mixed_magic));
+    static const uint8_t c23_magic[8] = {'Y','S','Q','C','2','3',0,0};
+    m->c23 = !memcmp(m->image, c23_magic, sizeof(c23_magic));
+    const int mixed = m->block16 || m->c23 || !memcmp(m->image, mixed_magic, sizeof(mixed_magic));
     m->group = u32(m->image + 12);
     const unsigned policy = u32(m->image + 48);
+    if (m->c23 && (m->group != 64 ||
+                   (policy != 8u && policy != 12u && policy != 13u && policy != 15u)))
+        return -1;
     if (mixed) {
         if ((m->group != 64 && m->group != 128) || (policy & ~63u))
             return -1;
