@@ -36,8 +36,16 @@ def chinese(name, text):
     if name == "amphibian":
         return "两栖" in text and ("蝌蚪" in text or ("水" in text and "陆" in text))
     if name == "dry":
-        return bool(re.search(r"(?:^|[^0-9])(?:3|三)个?小时", answer)
-                    and re.search(r"6条|六条|同时|一起|所有|并行", text))
+        # A repeated premise (three towels dried in three hours) or a
+        # sentence cut before its conclusion is not the six-towel answer.
+        duration = r"(?:3|三)个?小时"
+        six = r"(?:6|六)条毛巾"
+        if re.fullmatch(duration, text.rstrip("。！.!")):
+            return True
+        return bool(re.search(six+r"[^。！？.]{0,36}(?:需要|只需|用时)"+duration+
+                              r"(?:[。！.!]|$|(?:便|就|即可|来|左右))", text)
+                    or re.search(six+r"[^。！？.]{0,24}"+duration+
+                                 r"内[^。！？.]{0,12}(?:干燥|晾干|干了)", text))
     if name == "chairs":
         if re.fullmatch(r"10|十", text.rstrip("。！.!")):
             return True

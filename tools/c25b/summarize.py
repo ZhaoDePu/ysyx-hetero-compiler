@@ -93,7 +93,8 @@ def main():
         if not w.exists():
             continue
         metadata=json.loads(w.read_text())
-        scores=metrics(path)
+        full=d/"mx085-full" if key=="2-85" else path
+        scores=metrics(full if (full/"ppl.csv").exists() else path)
         screen=d/f"screen-{key}"
         if (screen/"screen.csv").exists() and not scores["mean_cosine_official"]:
             extra=metrics(screen)

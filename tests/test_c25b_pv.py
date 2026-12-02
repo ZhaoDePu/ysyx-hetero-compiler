@@ -2,6 +2,7 @@ import unittest
 import numpy as np
 
 from tools.c25b.draft_sweep import acceptance
+from tools.c25b.evaluate import chinese
 from tools.gen2_pack import quantize
 from tools.c25b.pv import BIAS, split_unsigned, split_dot, quantized_block
 
@@ -51,3 +52,11 @@ class SplitPVTests(unittest.TestCase):
             residual = w.reshape(32,2,64)-(q.astype(np.float32)-z[...,None])*s[...,None]
             return np.sum(imp*residual**2,axis=-1)
         self.assertTrue(np.all(err(True) <= err(False)))
+
+    def test_holdout_drying_requires_an_answer_to_six_towels(self):
+        self.assertFalse(chinese("dry", "六条毛巾同时晾晒，速度是一样的。既然每条毛巾在三小时内"))
+        self.assertFalse(chinese("dry", "三条毛巾在三小时后都干了。六条毛巾所需时间是两倍。"))
+        self.assertTrue(chinese("dry", "六条毛巾在三小时内也应该干了。"))
+        self.assertTrue(chinese("dry", "六条毛巾需要三小时来完全干燥。"))
+        self.assertTrue(chinese("chairs", "10"))
+        self.assertFalse(chinese("chairs", "110"))
