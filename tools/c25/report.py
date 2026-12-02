@@ -20,7 +20,7 @@ def main():
     a=args.archive
     meta=dict(npc_tcm_bytes=1344,npc_executable_bytes=304,npc_elf_bytes=1472,ucode_bytes=856,
               dequant_bytes=24,unit_tests=205,stage0_files=60,tc_rtl_vectors=10,
-              vc_golden_datasets=16,integrated_wave4=False,board_validated=False)
+              vc_golden_datasets=16,real_weight_tc_rtl_tiles=2,integrated_wave4=False,board_validated=False)
     lines=["# C25 Valence-RT Gen2 候选交付","",
            "**candidate。** Stage 0 固件、VC 工具链、五格式打包和离线套件通过。真核跑通 Stage 0 DDR/SRAM 回环。完整 TC/VC/NET VQ 载荷、运行中的接受数及整 Tile 提交接口待 Wave 4，实体板 Gen2 验证待位流。","",
            "## 接口与固件","",
@@ -30,7 +30,7 @@ def main():
            "- 七队列、深 8、256-bit 描述符及 32-bit 票号按照交接编码。固件目前从 TCM 读预置接受数，并在选择/回放及栅栏后发布；端到端动态接受数和全模型原子提交留待 Wave 4。",
            "- VC 主库 856 B、14 入口、214 字逐位一致。Stage 0 Icarus 复跑 13 类、16 组 C 黄金及 256 连拍 ×16 lane 通过。独立 Q16 Dequant 24 B 经真实 VC RTL 验证，两库共 880 B。原生 Top-K 索引为 16 bit，全词表 151,936 词需分片并归并全局 ID。","",
            "## 真实模型精度与投机解码","",
-           "SDK 五格式 INT8 / W4+zp / MXFP4 / MXFP6 E2M3 / b1.58 的 Stage 0 线号为 0 / 2 / 3 / 4 / 5。F=1/2、M=4 的十组 SDK→双 TC RTL 用例全部通过。F=2 只在同一尺度组内对齐两个 DOT4 面板。E3M2 可无损重分组时转 INT8+E8M0，其余显式拒绝。",
+           "SDK 五格式 INT8 / W4+zp / MXFP4 / MXFP6 E2M3 / b1.58 的 Stage 0 线号为 0 / 2 / 3 / 4 / 5。F=1/2、M=4 的十组 SDK→双 TC RTL 用例全部通过，两种真实 1.5B LM Head 的 F=2 分片亦逐位通过。F=2 只在同一尺度组内对齐两个 DOT4 面板。E3M2 可无损重分组时转 INT8+E8M0，其余显式拒绝。",
            "1.5B 和 0.5B 使用官方 BF16 checkpoint，SHA-256 分别为 dd924a11b4c220f385b51ffa522daea7c9f3d850e31b162bb5661df483c6d3ee 和 fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe。0.5B 从官方 ModelScope 镜像取回后核验。复用 C12/C23 校准矩，SmoothQuant α=0.6。W4+zp G64/FP16，MXFP4 G32/E8M0。整模型 CPU 回放结合 Wave 1 Scale-MAC 与既有 Q16/KV8 非线性语义。","",
            "| 1.5B | 首步平均余弦 | 首步 Top-1 | 双变量 fib | 中文，48-token | 教师强制 PPL | 同位自由生成 token | 镜像 B |",
            "|---|---:|---:|---:|---:|---:|---:|---:|"]

@@ -8,28 +8,44 @@ module tb_tc_pack;
   wire [31:0] overflow;
   reg [4:0] m;
   reg fold;
+  reg [1:0] group_code;
   reg [5:0] format;
   reg [127:0] zero_points;
   reg [511:0] scale;
+  reg [511:0] scale_word[0:0];
+  reg [255:0] activation_scales;
+  reg [3:0] wmode;
+  reg [1:0] amode;
+  reg [7:0] reference;
   reg [511:0] ap;
   reg [1023:0] b0,b1;
-  reg [511:0] a_all[0:7];
-  reg [1023:0] b0_all[0:7],b1_all[0:7];
+  reg [511:0] a_all[0:15];
+  reg [1023:0] b0_all[0:15],b1_all[0:15];
   reg [2047:0] want[0:3];
-  int file_id,wire_fmt,f,rows,g,e,n;
+  int file_id,wire_fmt,f,rows,g,e,n,wm,refe,fields;
   reg [63:0] z;
   string dir;
-  a12_tc_wave1 dut(clk,rst,cmd,ready,error,m,fold,2'd0,10'd32,10'd32,1'b0,1'b1,1'b1,
-      format,zero_points,256'd0,4'ha,scale,2'd2,{16{16'd127}},8'sd14,
+  a12_tc_wave1 dut(clk,rst,cmd,ready,error,m,fold,group_code,10'd32,10'd32,1'b0,1'b1,1'b1,
+      format,zero_points,256'd0,wmode,scale,amode,activation_scales,reference,
       valid,panel_ready,ap,b0,b1,out,take,slot,row,result,overflow);
   initial begin
     if(!$value$plusargs("vectors=%s",dir)) $fatal(1,"missing fixture");
     file_id=$fopen({dir,"/metadata.txt"},"r");
-    if($fscanf(file_id,"%d %d %d %d %d %h",wire_fmt,f,rows,g,e,z)!=6) $fatal(1,"metadata");
+    fields=$fscanf(file_id,"%d %d %d %d %d %h %d %d",wire_fmt,f,rows,g,e,z,wm,refe);
+    if(fields!=6 && fields!=8) $fatal(1,"metadata");
     $fclose(file_id);
-    m=5'(rows); fold=f==2;
+    m=5'(rows); fold=f==2; group_code=g==64 ? 2'd1 : 2'd0;
     format={3'(wire_fmt),3'(wire_fmt)};
-    zero_points={z,z}; scale={32{16'(e)}};
+    zero_points={z,z};
+    if(fields==8) begin
+      wmode={2'(wm),2'(wm)}; amode=0; activation_scales={16{16'h3c00}};
+      reference=8'(refe);
+      $readmemh({dir,"/scale.hex"},scale_word);
+      scale=scale_word[0];
+    end else begin
+      wmode=4'ha; amode=2; activation_scales={16{16'd127}};
+      reference=14; scale={32{16'(e)}};
+    end
     n=g/(4*f);
     $readmemh({dir,"/a.hex"},a_all,0,n-1);
     $readmemh({dir,"/b0.hex"},b0_all,0,n-1);
