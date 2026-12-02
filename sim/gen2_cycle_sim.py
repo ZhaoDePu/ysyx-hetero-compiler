@@ -118,7 +118,7 @@ def schedule(jobs,dispatch=ARGV_ISSUE,serialize=False):
         records.append((j.name,j.queue,posted,start,finish,retire))
     return records
 
-def projection_jobs(payload,context,m,fold,dn,tile,bw,mhz,read_ids,groups=7):
+def projection_jobs(payload,kv_bytes,q_width,context,m,fold,dn,tile,bw,mhz,read_ids,groups=7):
     # Divide a layer into group-of-projections staging slots. Wave 4 packs an
     # engine command per macro projection, not one MMIO push per K group.
     machines=max(1,tile)
@@ -128,6 +128,12 @@ def projection_jobs(payload,context,m,fold,dn,tile,bw,mhz,read_ids,groups=7):
     wave=[]; prior=None; turnover=[None,None]
     tma_latency=math.ceil(mhz*.4)
     g32=groups==14
+    if kv_bytes:
+        rounded_kv=math.ceil(kv_bytes/machines/64)*64
+        rounds=math.ceil(rounded_kv/64/read_ids)
+        kv_dma=max(math.ceil(rounded_kv*mhhz(mhz)/(bw/machines)),rounds*tma_latency)+tma_latency
+        wave.append(Job("kv-load","LD1",kv_dma,(),(Access(0x180000,64,True),),
+                        0,physical+per_payload*8,rounded_kv))
     for ix in range(groups):
         slot=ix%2
         owner=local[slot]
@@ -145,13 +151,22 @@ def projection_jobs(payload,context,m,fold,dn,tile,bw,mhz,read_ids,groups=7):
                         physical+ix*amount,amount))
         coefficients=amount/(.53125 if g32 else .547)
         tc_cycles=max(math.ceil(coefficients/(128*fold)),math.ceil(coefficients*m/((32 if g32 else 64)*16)))
-        wave.append(Job(tc,"TC",tc_cycles,(ld,) if prior is None else (ld,prior),
-                        (Access(owner,64,False),Access(owner+64,64,True))))
-        # Attention uses the high-precision VC path. Costs of reduction and
-        # projection handoff are explicit, while macro adapter delay is pending.
-        vc_cycles=VC_FIRST+math.ceil(m*(1536+(context*3 if ix==3 and not dn else 0))/16)
-        wave.append(Job(vc,"VC",vc_cycles,(tc,),
-                        (Access(owner+64,64,False),Access(owner+128,64,True))))
+        at_attention=bool(kv_bytes and ix==3)
+        tc_deps=(ld,) if prior is None else (ld,prior)
+        tc_access=(Access(owner,64,False),Access(owner+64,64,True))
+        vc_access=(Access(owner+64,64,False),Access(owner+128,64,True))
+        vc_cycles=VC_FIRST+math.ceil(m*1536/16)
+        if at_attention:
+            # QK uses the integer TC pair. The unqualified INT8-P path is
+            # omitted; high-precision PV and its online normalization use VC.
+            score_ops=q_width*context
+            tc_cycles+=math.ceil(score_ops/(machines*128*fold))
+            tc_deps+=("kv-load",)
+            tc_access+=(Access(0x180000,64,False),)
+            vc_access+=(Access(0x180000,64,False),)
+            vc_cycles+=math.ceil(m*(score_ops+3*context*q_width/128)/(machines*16))
+        wave.append(Job(tc,"TC",tc_cycles,tc_deps,tc_access))
+        wave.append(Job(vc,"VC",vc_cycles,(tc,),vc_access))
         wave.append(Job(st,"ST",tma_latency+2,(vc,),(Access(owner+128,64,False),),
                         0,physical+per_payload*2+64*ix,64))
         turnover[slot]=st
@@ -185,7 +200,9 @@ def full_model(model,bytes_,tile,mhz,bw,m,fmt,context,read_ids):
         kv_bytes=(context*(2*4*256+8*4) if model=="q27" else
                   context*(528 if model=="q15" else 272))
         weight_bytes=round(bytes_*fraction)
-        jobs=projection_jobs(weight_bytes+(0 if recurrent or layer==model_layers else kv_bytes),context,m,fold,
+        q_width={"q05":896,"q15":1536,"q27":24*256}[model]
+        layer_kv=0 if recurrent or layer==model_layers else kv_bytes
+        jobs=projection_jobs(weight_bytes,layer_kv,q_width,context,m,fold,
                              recurrent,tile,bw,mhz,read_ids,fmt_groups)
         trace=schedule(jobs)
         end=max(t[-1] for t in trace)

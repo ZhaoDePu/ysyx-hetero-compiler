@@ -80,7 +80,7 @@ def main():
         peak=sum(x[key] for x in (draft,im) for key in ("bytes","kv_bytes"))
         lines.append(f"| {'W4+zp' if k=='1' else 'MXFP4'} | {peak:,} | {(3<<29)-peak-(128<<20):,} |")
     lines += ["","## 周期模型与预测","",
-              "整数周期调度记录七队列深度、队首顺序、票号、4×512-bit 1R1W、SC 第 4 组 128-bit 侧门及七次有界绕过、TMA、两 TC 与 VC II=1/8 拍。NPC 发令量级来自本轮真核样本，约 594 拍。整模型 trace 以投影宏代表分片，地址冲突检查用 64 B 锚点。Wave 4 适配器、尾时和真实内存驻留接入后才可做整 Tile 逐拍验收。",
+              "整数周期调度记录七队列深度、队首顺序、票号、4×512-bit 1R1W、SC 第 4 组 128-bit 侧门及七次有界绕过、TMA、两 TC 与 VC II=1/8 拍。NPC 发令量级来自本轮真核样本，约 594 拍。整模型 trace 以投影宏代表分片，地址冲突检查用 64 B 锚点。DDR 假定传输紧致权重，由硬件适配器为 TC 扩展 64 B 面板。QK 在 TC 建模，PV 保持 C24 门限下所需的高精度 VC 路径，并单列 KV 读取。Wave 4 适配器、尾时和真实内存驻留接入后才可做整 Tile 逐拍验收。",
               "以下表格为外存目标带宽档。按 400 ns RTT 与 64 B 单拍，Z15 10–12 GB/s 需约 63–75 笔等效在途，4T/8T 需约 171/128 笔。原生 32 ID 单拍口径另列 CSV。高档吞吐依赖 burst 或更大等效在途深度。",
               "", "| Z15 Gen2 200 MHz，128 ctx | M=1 tok/s，10–12 GB/s | M=4 tok/s，10–12 GB/s |","|---|---:|---:|"]
     rs=[r for r in read(a/"cycles"/"gen2-performance.csv") if r["transport"]=="bandwidth-target"]
