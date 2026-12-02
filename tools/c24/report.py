@@ -69,6 +69,7 @@ def budget(a):
             a/"pv-context-0"/"long-input.ids").read_bytes()
     meta["pv_short"] = pv
     meta["pv_long"] = longest
+    lines.append("")
     for r in pv[1:]:
         b = r["block"]
         long_pass = all(k["cosine"] >= .99 and k["ref_top1"] == k["int8_top1"]
