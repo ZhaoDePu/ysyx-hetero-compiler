@@ -118,7 +118,7 @@ def schedule(jobs,dispatch=ARGV_ISSUE,serialize=False):
         records.append((j.name,j.queue,posted,start,finish,retire))
     return records
 
-def projection_jobs(payload,kv_bytes,q_width,context,m,fold,dn,tile,bw,mhz,read_ids,groups=7):
+def projection_jobs(payload,kv_bytes,q_width,context,m,fold,dn,tile,bw,mhz,read_ids,groups=7,pv_costs=None):
     # Divide a layer into group-of-projections staging slots. Wave 4 packs an
     # engine command per macro projection, not one MMIO push per K group.
     machines=max(1,tile)
@@ -164,9 +164,47 @@ def projection_jobs(payload,kv_bytes,q_width,context,m,fold,dn,tile,bw,mhz,read_
             tc_deps+=("kv-load",)
             tc_access+=(Access(0x180000,64,False),)
             vc_access+=(Access(0x180000,64,False),)
-            vc_cycles+=math.ceil(m*(score_ops+3*context*q_width/128)/(machines*16))
+            if pv_costs is None:
+                vc_cycles+=math.ceil(m*(score_ops+3*context*q_width/128)/(machines*16))
         wave.append(Job(tc,"TC",tc_cycles,tc_deps,tc_access))
-        wave.append(Job(vc,"VC",vc_cycles,(tc,),vc_access))
+        if at_attention and pv_costs:
+            pair, prep, fix, overlapped=pv_costs
+            if overlapped:
+                # Sixteen groups with alternating lifetimes. Repeated dispatch and
+                # fence costs are modeled, with one macro per stage per chunk.
+                start=tc
+                active=[]
+                completed=[tc,tc]
+                for chunk in range(17):
+                    if chunk<16:
+                        idx=chunk%2
+                        window=0x4000+idx*0x80000
+                        p=f"{prefix}-pvpack-{chunk}"
+                        wave.append(Job(p,"VC",math.ceil(prep/16),
+                                        tuple(dict.fromkeys((start,completed[idx]))),
+                                        (Access(window,64,True),Access(0x180000,64,False))))
+                        t=f"{prefix}-pvtc-{chunk}"
+                        output=0x184000+idx*64
+                        wave.append(Job(t,"TC",math.ceil(pair/16),(p,),
+                                        (Access(window,64,False),Access(output,64,True))))
+                        active.append((t,output))
+                        start=p
+                    if chunk:
+                        t,output=active[chunk-1]
+                        last_fix=f"{prefix}-pvfix-{chunk-1}"
+                        wave.append(Job(last_fix,"VC",math.ceil(fix/16),(t,),
+                                        (Access(output,64,False),)))
+                        completed[(chunk-1)%2]=last_fix
+            else:
+                p=f"{prefix}-pvpack"
+                t=f"{prefix}-pvtc"
+                last_fix=f"{prefix}-pvfix"
+                wave.append(Job(p,"VC",prep,(tc,),(Access(0x4000,64,True),Access(0x180000,64,False))))
+                wave.append(Job(t,"TC",pair,(p,),(Access(0x4000,64,False),Access(0x184000,64,True))))
+                wave.append(Job(last_fix,"VC",fix,(t,),(Access(0x184000,64,False),)))
+            wave.append(Job(vc,"VC",vc_cycles,(last_fix,),vc_access))
+        else:
+            wave.append(Job(vc,"VC",vc_cycles,(tc,),vc_access))
         wave.append(Job(st,"ST",tma_latency+2,(vc,),(Access(owner+128,64,False),),
                         0,physical+per_payload*2+64*ix,64))
         turnover[slot]=st
@@ -187,23 +225,31 @@ def projection_jobs(payload,kv_bytes,q_width,context,m,fold,dn,tile,bw,mhz,read_
 def mhhz(mhz):
     return int(mhz*1e6)
 
-def full_model(model,bytes_,tile,mhz,bw,m,fmt,context,read_ids):
+def full_model(model,bytes_,tile,mhz,bw,m,fmt,context,read_ids,pv_costs=None, layers_override=None, head_fraction=.15):
     model_layers={"q05":24,"q15":28,"q27":64}[model]
+    if layers_override is not None:
+        if not 1 <= layers_override <= model_layers:
+            raise ValueError("invalid model depth")
+        model_layers=layers_override
+    if not 0 < head_fraction < 1:
+        raise ValueError("invalid head fraction")
     fmt_groups=14 if fmt==2 else 7
     fold=2 if m<=8 else 1
     wall=0
     results=[]
     dn_exposed=0
     for layer in range(model_layers+1):
-        fraction=.15 if layer==model_layers else .85/model_layers
+        fraction=head_fraction if layer==model_layers else (1-head_fraction)/model_layers
         recurrent=model=="q27" and layer<64 and layer%4!=3
         kv_bytes=(context*(2*4*256+8*4) if model=="q27" else
                   context*(528 if model=="q15" else 272))
         weight_bytes=round(bytes_*fraction)
         q_width={"q05":896,"q15":1536,"q27":24*256}[model]
+        if pv_costs and model=="q27":
+            kv_bytes += math.ceil(context/128)*4*256*2  # four KV heads, s16 Vsum per group
         layer_kv=0 if recurrent or layer==model_layers else kv_bytes
         jobs=projection_jobs(weight_bytes,layer_kv,q_width,context,m,fold,
-                             recurrent,tile,bw,mhz,read_ids,fmt_groups)
+                             recurrent,tile,bw,mhz,read_ids,fmt_groups,pv_costs)
         trace=schedule(jobs)
         end=max(t[-1] for t in trace)
         if recurrent:

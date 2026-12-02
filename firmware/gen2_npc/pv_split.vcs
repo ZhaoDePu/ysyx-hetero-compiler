@@ -1,0 +1,25 @@
+# Slot 0: finite nonnegative FP32 gains (Softmax coefficient × KV8 V scale).
+# Slot 3: binary32 power-of-two inverse block unit; zero is legal for zero block.
+# Slot 4: scalar s32 constant -(0x4b400000 + 128) = 0xb4bfff80.
+# Slots 1 and 2: two int8 streams in the low bytes of each of 16 words.
+# 12582912 has 1.0 ulp on each side, so ADD to it rounds to even.
+@pv_split
+CONST s0 0x4b40
+CONST s1 0x3b80
+CONST s2 0x3eff
+LOAD s3 3
+LOAD s4 4
+LOOP work
+LOAD v0 0
+EXEC v0 v0 s3 v0 1 0 0
+EXEC v1 v0 s0 v0 0 0 0
+EXEC v2 v1 s4 v0 3 0 0
+EXEC v3 v1 s0 v0 11 0 0
+EXEC v3 v3 s1 v0 1 0 0
+EXEC v3 v3 s2 v0 11 0 0
+EXEC v3 v3 s0 v0 0 0 0
+EXEC v3 v3 s4 v0 3 0 0
+STORE v3 1
+STORE v2 2
+AGAIN
+END

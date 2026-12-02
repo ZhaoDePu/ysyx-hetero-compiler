@@ -46,14 +46,20 @@ def floating(a, prompts):
     table(a.out/"ppl.csv",out)
 
 
-def quantized(a,prompts):
-    driver=Integer(a.library,a.weights)
+def quantized(a,prompts,driver_factory=Integer):
+    driver=driver_factory(a.library,a.weights)
     seqs=[]
     for p in prompts:
         name=p["name"]
         seqs.append(driver.generate(p["ids"],p["minimum"],p["maximum"],a.out/f"{name}.first-logits"))
         print(name,len(seqs[-1]),flush=True)
-    save(a,[(p["name"],p["prompt"],p["minimum"],p["maximum"]) for p in prompts],seqs)
+    original = a.reference
+    if getattr(a, "no_cross_model", False):
+        a.reference = None
+    try:
+        save(a,[(p["name"],p["prompt"],p["minimum"],p["maximum"]) for p in prompts],seqs)
+    finally:
+        a.reference = original
     rows=[]
     for p,then in corpus(prompts,a.reference):
         driver.lib.q15_reset(driver.state)

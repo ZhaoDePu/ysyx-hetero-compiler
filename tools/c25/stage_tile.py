@@ -14,9 +14,8 @@ def read_tile(path,record,fmt,gidx,first,fold,m):
         raise ValueError("invalid format or aligned output tile")
     count=min(16,n-first)
     start=gidx*n+first
-    layout={1:(64,2),2:(32,1)}
-    expected_group,sbytes=layout[fmt]
-    if g!=expected_group:
+    sbytes = 2 if fmt == 1 else 1
+    if g not in ((32,64) if fmt == 1 else (32,)):
         raise ValueError("group differs from format")
     compressed=np.zeros((16,g//2),np.uint8)
     scale=np.full(16,0x3c00 if fmt==1 else 127,dtype="<u2")
@@ -26,7 +25,7 @@ def read_tile(path,record,fmt,gidx,first,fold,m):
         raise ValueError("record outside image")
     with path.open("rb") as f:
         header=struct.unpack("<8s14I",f.read(64))
-        if header[0]!=b"VPKG2QW\0" or header[2]!=g or header[11]!=fmt:
+        if header[0]!=b"VPKG2QW\0" or header[2]!=g or (header[11]!=fmt and not (header[11]==3 and g==32)):
             raise ValueError("record and vpack header disagree")
         def part(name,width,limit):
             off=record[name]+start*width
@@ -61,7 +60,8 @@ def main():
     p.add_argument("--m",type=int,default=4)
     a=p.parse_args()
     meta=json.loads(a.metadata.read_text())
-    r=read_tile(a.image,meta["matrices"][a.name],meta["format"],a.group_index,a.first_column,a.fold,a.m)
+    record=meta["matrices"][a.name]
+    r=read_tile(a.image,record,FORMATS.index(record["wire"]),a.group_index,a.first_column,a.fold,a.m)
     a.out.mkdir(parents=True,exist_ok=True)
     for key in ("panels","scales","zeros"):
         (a.out/f"{key}.bin").write_bytes(r[key])

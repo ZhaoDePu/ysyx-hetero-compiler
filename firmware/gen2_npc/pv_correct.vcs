@@ -1,0 +1,12 @@
+# Slot 0: low32 of the bounded signed 48-bit TC output 256*hi_dot+lo_dot.
+# Slot 1: signed G=128 sum of V codes, sign-extended to i32.
+# Slot 3: 32896. Slot 2: exact signed U16×INT8 dot (fits in i32).
+@pv_correct
+LOAD s0 3
+LOOP work
+LOAD v0 0
+LOAD v1 1
+EXEC v2 v1 s0 v0 4 0 0
+STORE v2 2
+AGAIN
+END

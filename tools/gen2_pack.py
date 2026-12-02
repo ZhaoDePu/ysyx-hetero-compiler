@@ -74,7 +74,7 @@ def native_panels(codes, fmt, group, fold, m):
     return line.reshape(group//(4*fold),fold,64)
 
 
-def quantize(x, importance, fmt, group):
+def quantize(x, importance, fmt, group, fit_affine=False):
     """Return unsigned wire symbols and positive per-group scales."""
     w = np.asarray(x,dtype=np.float32).reshape(len(x),-1,group)
     diag = np.asarray(importance,dtype=np.float32).reshape(-1,group)
@@ -86,18 +86,33 @@ def quantize(x, importance, fmt, group):
         codes=np.zeros_like(w,dtype=np.uint8)
         scales=np.ones_like(lo,dtype="<f2")
         zeros=np.zeros_like(lo,dtype=np.uint8)
+        def candidate(s, z):
+            sf = s.astype(np.float32)
+            q = np.rint(w/sf[...,None]+z[...,None]).clip(0,15)
+            center = q-z[...,None]
+            loss = np.sum(np.square(w-center*sf[...,None])*diag,axis=-1)
+            improve = loss<best
+            best[improve]=loss[improve]
+            codes[improve]=q[improve].astype(np.uint8)
+            scales[improve]=s[improve]
+            zeros[improve]=z[improve]
+            return center
+
         with np.errstate(under="ignore"):
             for rate in (1.,.95,.875,.8):
                 s=np.maximum((hi-lo)*(rate/15),2**-24).astype("<f2")
                 z=np.rint(-lo*rate/s.astype(np.float32)).clip(0,15).astype(np.uint8)
-                sf=s.astype(np.float32)
-                q=np.rint(w/sf[...,None]+z[...,None]).clip(0,15)
-                loss=np.sum(np.square(w-(q-z[...,None])*sf[...,None])*diag,axis=-1)
-                mask=loss<best
-                best[mask]=loss[mask]
-                codes[mask]=q[mask].astype(np.uint8)
-                scales[mask]=s[mask]
-                zeros[mask]=z[mask]
+                center = candidate(s,z)
+                if fit_affine:
+                    # Keep the original candidate. Refit on the diagonal
+                    # objective using actual representable FP16 step sizes.
+                    for zdelta in (-1,0,1):
+                        zp = (z.astype(np.int16)+zdelta).clip(0,15).astype(np.uint8)
+                        c = candidate(s,zp) if zdelta else center
+                        denom = np.sum(c*c*diag,axis=-1)
+                        numer = np.sum((w*c)*diag,axis=-1)
+                        ls = np.divide(numer,denom,out=s.astype(np.float32),where=denom>0)
+                        candidate(np.maximum(ls,2**-24).astype("<f2"),zp)
         return codes,scales,zeros
     if fmt in (2,3):
         book=(MX4 if fmt==2 else MX6).astype(np.float32)/(2 if fmt==2 else 8)
