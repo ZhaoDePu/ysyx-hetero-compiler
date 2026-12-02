@@ -32,7 +32,10 @@ def tile_trace(mesh, model, m, ctx, mhz, dn_passes, exposed, fold):
         state = 0 if attention else (2 * STATE // 48)
         dram = ceil((weights + kv + state) * mhz * 1e6 / bw)
         # Broadcast across M rows. Two arrays, 32 outputs total, DOT4.
-        tc = ceil(weights / (WEIGHT_BYTES_PER_COEFFICIENT * mesh * fold * 128))
+        coefficients = weights / WEIGHT_BYTES_PER_COEFFICIENT
+        tc_dot = ceil(coefficients / (mesh * fold * 128))
+        tc_scale = ceil(coefficients * m / (G * mesh * 16))
+        tc = max(tc_dot, tc_scale)
         attn_tc = ceil(2 * qheads * D * ctx / (mesh * fold * 128)) if attention else 0
         # 4 vector passes = u reduction, alpha scale, update FMA, o reduction.
         # Add separate norms/convolution and explicit row fill/drain estimates.
@@ -54,6 +57,7 @@ def tile_trace(mesh, model, m, ctx, mhz, dn_passes, exposed, fold):
                        batch=m, fold=fold, dn_vector_passes=dn_passes, overlap_credit=exposed,
                        layer=layer, mode="gqa" if attention else "dn",
                        begin_cycle=wall, end_cycle=end, tc_cycles=tc+attn_tc, dram_cycles=dram,
+                       tc_dot_cycles=tc_dot, tc_scale_cycles=tc_scale,
                        vc_dn_cycles=dn, vc_dn_hidden=hidden, vc_dn_exposed=visible,
                        vc_gqa_cycles=vc_gqa, vc_gqa_exposed=gqa_visible,
                        weight_B_tile=ceil(weights/mesh), kv_B_tile=ceil(kv/mesh),

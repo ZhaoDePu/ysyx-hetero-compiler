@@ -144,7 +144,14 @@ def budget(a):
                 lines.append(f"| {name} | {count} | {m} | {exposure} | {float(good['wall_ms']):.2f} ms | {float(good['tau_needed_for_15']):.3f} |")
     lines += ["",
               "8-Tile 约 2% 和 4-Tile 约 12% 均受 SRAM 仲裁、发射机会和 DN 行驻留影响。15% 可用时隙的理想场景能压下暴露，六拍/5% 场景会显著越线。需要每组 512 bit 1R1W 端口冲突计数，不能用 4 组的总带宽代替冲突验证。建议两组分开承载 VC 指令的输入行、TC 顺序读占一组，另一组留给 TMA/跨层状态流。第三个 FP32 operand 应优先来自寄存器。16 lane 的 3 路 FP32 读在两组可见时最小 II=2，三路读与 TC 单路读在四组下占满所有读位。2 路 BF16 连续打包可共用一个 512-bit 读请求，若源地址不同则仍需要独立读位。TMA 与 VC 的写位置也要分开分配。每行 state 512 B，硬件行双缓冲 1 KiB。",
-              "完整 SS/TT、8K/32K、F=1/2 账本另附。2K 冷 Prefill 单列，16 行一批且 F=1，Qwen3.5 形状模型 4T SS/TT 为 26.93/23.77 s，8T 为 16.13/14.55 s。这里只含当前模型的分块、状态与存储调度假设，硬件 27B 的冷 TTFT 与逐 token P95 均待真实样片或 RTL 验收。",
+              "完整 SS/TT、8K/32K、F=1/2 账本另附。2K 冷 Prefill 单列，16 行一批且 F=1，DOT 与每 Tile 16 路 Scale-MAC 中取较慢者。这里只含当前模型的分块、状态与存储调度假设，硬件 27B 的冷 TTFT 与逐 token P95 均待真实样片或 RTL 验收。",
+              "", "| 2K 冷 Prefill | Tile | SS 501 MHz | TT 705 MHz |", "|---|---:|---:|---:|"]
+    cold = read(a/"cycles"/"cold-prefill.csv")
+    for name in ("qwen35-27b-shape","gqa-27b","gqa-27b-kv4"):
+        for count in (4,8):
+            r = [float(r["modeled_ttft_ms"])/1000 for r in cold if r["model"]==name and int(r["tiles"])==count]
+            lines.append(f"| {name} | {count} | {r[0]:.2f} s | {r[1]:.2f} s |")
+    lines += [
               "",
               "| 1.5B v14 / 128-token 的 Op14 账本 | 估算或精算 |",
               "|---|---:|",
