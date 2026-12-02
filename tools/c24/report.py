@@ -24,7 +24,7 @@ def budget(a):
               "依据冻结规格 v2.0.1-frozen，SHA-256 `51a7b1810543ffb1984f8a8bc85490f48f416bcbb3101675166e2a7c350fbc43`。分支起点为 C22C `1880d01`，复用该提交继承的 C23 生产算术。仅运行离线软件与周期模型。",
               "", "## 1. Attention P INT8", "",
               "实测使用官方 Qwen2.5-1.5B-Instruct 快照 `989aa798…` 的 C23 W4-Full 镜像，G64 A8 和 KV8 固定。官方 BF16 SHA-256 为 `dd924a11b4c220f385b51ffa522daea7c9f3d850e31b162bb5661df483c6d3ee`，实际 W4 镜像为 `a87cadb931a76e6bd970b92cc2fa58173da035f1a0829ea4d66df11561fe6e86`。资产巡检未发现更大 checkpoint。",
-              "A/B 固定 QK、RoPE、KV8 和 Softmax 的 Q24 exp LUT，参考支路用未 INT8 量化的权重，对同一个全局分母做归一化，八条短提示首步完全复现 C23。缩放折叠后比较单 head 共用一个 P 尺度与每 128 token 独立尺度。各块的 TC 输出为 INT32 dot，由外层加权合并，最后写 Q16。该实验隔离 P 量化误差，未同时替换 QK 算术或冻结一遍 online softmax。",
+              "A/B 固定 QK、RoPE、KV8 和 Softmax 的 Q24 exp LUT，参考支路用未 INT8 量化的权重，对同一个全局分母做归一化，八条短提示首步完全复现 C23。缩放折叠后比较单 head 共用一个 P 尺度与每 128 token 独立尺度。每块先算 g_i = exp_q24[i] × s_v[i]，以该块 peak = max g_i 决定 q_i = round(127 × g_i / peak) ∈ [0, 127]。各块 TC 输出 INT32 dot(q, KV8码)，外层乘 peak / (127 × 全局 exp_q24 之和) 后累加，末尾统一写 Q16。该实验隔离 P 量化误差，未同时替换 QK 算术或冻结一遍 online softmax。",
               "", "| P 路径 | 短提示平均余弦 | 首步 Top‑1 | 最大绝对 logits 误差 | fib 双变量迭代 | 中文 48-token | 晾晒补至 96 token 后 |",
               "|---|---:|---:|---:|---:|---:|---:|"]
     pv = []
@@ -156,7 +156,7 @@ def budget(a):
     lines += ["",
               "把代理 τ 代入 27B 轮耗时的敏感性对照见 tau-27b-what-if.csv，其中未加真实 MTP 草稿成本。",
               "8-Tile 约 2% 和 4-Tile 约 12% 均受 SRAM 仲裁、发射机会和 DN 行驻留影响。15% 可用时隙的理想场景能压下暴露，六拍/5% 场景会显著越线。需要每组 512 bit 1R1W 端口冲突计数，不能用 4 组的总带宽代替冲突验证。建议两组分开承载 VC 指令的输入行、TC 顺序读占一组，另一组留给 TMA/跨层状态流。第三个 FP32 operand 应优先来自寄存器。16 lane 的 3 路 FP32 读在两组可见时最小 II=2，三路读与 TC 单路读在四组下占满所有读位。2 路 BF16 连续打包可共用一个 512-bit 读请求，若源地址不同则仍需要独立读位。TMA 与 VC 的写位置也要分开分配。每行 state 512 B，硬件行双缓冲 1 KiB。FP32 state 每个 DN 层每 Tile 为 768 KiB（4T）或 384 KiB（8T）。4T 若将状态整层双副本放入 SRAM，就独占 1.5 MiB；默认按行或小页流送，从 DRAM 主、副地址分离提交。",
-              "完整 SS/TT、8K/32K、F=1/2 账本另附。2K 冷 Prefill 单列，16 行一批且 F=1，DOT 与每 Tile 16 路 Scale-MAC 中取较慢者。这里只含当前模型的分块、状态与存储调度假设，硬件 27B 的冷 TTFT 与逐 token P95 均待真实样片或 RTL 验收。",
+              "完整 SS/TT、8K/32K、F=1/2 账本另附。M=2 每轮最多交付 2 个 token，即使全接收也跨不过 4T 32K 的 15 tok/s 门槛。2K 冷 Prefill 单列，16 行一批且 F=1，DOT 与每 Tile 16 路 Scale-MAC 中取较慢者。这里只含当前模型的分块、状态与存储调度假设，硬件 27B 的冷 TTFT 与逐 token P95 均待真实样片或 RTL 验收。",
               "", "| 2K 冷 Prefill | Tile | SS 501 MHz | TT 705 MHz |", "|---|---:|---:|---:|"]
     cold = read(a/"cycles"/"cold-prefill.csv")
     for name in ("qwen35-27b-shape","gqa-27b","gqa-27b-kv4"):
