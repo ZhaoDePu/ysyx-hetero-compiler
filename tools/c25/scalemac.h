@@ -39,12 +39,13 @@ static inline int64_t scale_term(int dot, half_scale a, half_scale w, int mx)
         exponent=a.exp+w.exp+(int)hi+(int)bumped;
     }
     const int shift=-2-exponent;
-    uint64_t p=(uint64_t)(dot<0 ? -dot : dot)*m;
-    if (shift>=40) return 0;
+    uint64_t p=(uint64_t)(dot<0 ? -(int64_t)dot : dot)*m;
+    if (!p || shift>=40) return 0;
     if (shift>0) p=(p+(UINT64_C(1)<<(shift-1)))>>shift;
     if (shift<0) {
         const unsigned s=(unsigned)-shift;
-        if (s>=48 || p>((UINT64_C(1)<<48)>>s))
+        const uint64_t limit=(UINT64_C(1)<<48)-(dot>=0);
+        if (s>48 || p>(limit>>s))
             return dot<0 ? -(INT64_C(1)<<48) : (INT64_C(1)<<48);
         p<<=s;
     }

@@ -161,12 +161,13 @@ def main():
     subprocess.run(["clang","--target=riscv32","-march=rv32e","-mabi=ilp32e","-c",str(here/"npc.S"),"-o",str(obj)],check=True)
     code=link_text(obj)
     flat=image(code,args.mode,args.accepted)
+    accepted=W.unpack_from(flat,HEADER+8)[0]
     (args.out/"npc_bringup.bin").write_bytes(flat)
     (args.out/"npc_bringup.elf").write_bytes(elf(flat))
     (args.out/"npc_bringup.hex").write_text("".join(f"{w[0]:08x}\n" for w in struct.iter_unpack("<I",flat)))
     (args.out/"npc_audit.json").write_text(json.dumps(dict(isa="rv32e/ilp32e",elf_flags=8,
                  executable_bytes=len(code),instructions=len(code)//4,stack_bytes=1024,tcm_bytes=len(flat),
-                 mode=args.mode,accepted=args.accepted),indent=2)+"\n")
+                 mode=args.mode,accepted=accepted),indent=2)+"\n")
 
 if __name__=="__main__":
     main()

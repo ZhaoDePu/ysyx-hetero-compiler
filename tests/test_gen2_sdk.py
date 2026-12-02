@@ -11,10 +11,14 @@ from tools.c25.abi import STAGE0, capabilities
 
 class Gen2Sdk(unittest.TestCase):
     def test_vc_fixed_words_and_flow(self):
-        code,entries=vc_asm.assemble("@simple\nCONST s0 0x3f80\nLOOP 8\nROWLOAD v0\nAGAIN\nEND\n")
+        code,entries=vc_asm.assemble("@simple\nCONST s0 0x3f80\nLOOP 8\nROWLOAD v0 0 0\nAGAIN\nEND\n")
         self.assertEqual(code.hex(),"803f004808000050000000700000006000000000")
         self.assertEqual(vc_asm.assemble(vc_asm.disassemble(code,entries)),(code,entries))
-        for source in ("LOOP 1\nEND","SKIPZ s1 99\nEND","AGAIN\nEND","ROWSTORE s1\nEND"):
+        assert vc_asm.encode("MASK s3 1")==0xA3010000
+        assert vc_asm.encode("ROWSTORE v2 1 7")==0x82008700
+        assert vc_asm.encode("QSUM v4")==0x90400A00
+        assert vc_asm.encode("LOAD v0 255")==0x100000ff
+        for source in ("LOOP 2\nSKIPZ s0 2\nAGAIN\nLOOP 2\nAGAIN\nEND","LOOP 1\nEND","SKIPZ s1 99\nEND","AGAIN\nEND","ROWSTORE s1 0 0\nEND"):
             with self.assertRaises(ValueError):
                 vc_asm.assemble("@main\n"+source)
 
@@ -48,6 +52,8 @@ class Gen2Sdk(unittest.TestCase):
         x=np.full((1,32),31,np.uint8)
         q,e=gen2_pack.e3m2_to_int8(x,np.array([127],np.uint8))
         self.assertEqual((q[0,0],e[0]),(112,125))
+        q,e=gen2_pack.e3m2_to_int8(np.full((1,32),12,dtype=np.uint8),np.array([0],np.uint8))
+        self.assertEqual((q[0,0],e[0]),(1,0))
         x[0,0]=1
         with self.assertRaises(ValueError):
             gen2_pack.e3m2_to_int8(x,np.array([127],np.uint8))

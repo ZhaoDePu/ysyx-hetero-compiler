@@ -123,7 +123,8 @@ def quantize(x, importance, fmt, group):
     if fmt==4 and group==x.shape[-1]:
         peak=np.max(np.abs(w),axis=-1,keepdims=True)
         mask=np.abs(w)>peak/3
-        scale=np.maximum((np.abs(w)*mask).sum()/max(1,mask.sum()),2**-24).astype("<f2")
+        scale=np.maximum((np.abs(w)*mask).sum(axis=-1)/np.maximum(1,mask.sum(axis=-1)),
+                         2**-24).astype("<f2")
         return np.where(mask,np.where(w>0,1,2),0).astype(np.uint8),scale,None
     raise ValueError("incompatible format/group; E3M2 has no Wave 1 wire mode")
 
@@ -141,17 +142,18 @@ def e3m2_to_int8(symbols,e8m0):
     f=code&3
     unit=np.where(ex==0,f,(4+f)<<np.maximum(ex-1,0))
     unit=np.where(code&32,-unit,unit)
-    shift=np.zeros(e.shape,dtype=np.int16)
-    result=unit.copy()
-    for n in range(1,3):
-        need=np.max(np.abs(result),axis=-1)>127
-        if np.any(need & np.any(unit&((1<<n)-1),axis=-1)):
-            raise ValueError("E3M2 group mixes incompatible small and large values")
-        result[need]=unit[need]>>n
-        shift[need]=n
+    shift=np.full(e.shape,-1,dtype=np.int16)
+    result=np.zeros_like(unit)
+    for n in range(5):
+        candidate=unit>>n
+        exp=e.astype(np.int16)+n-4
+        eligible=(shift<0)&(exp>=0)&(exp<=254)&np.all((unit&((1<<n)-1))==0,axis=-1)
+        eligible &= np.all((candidate>=-128)&(candidate<=127),axis=-1)
+        result[eligible]=candidate[eligible]
+        shift[eligible]=n
+    if np.any(shift<0):
+        raise ValueError("E3M2 group cannot be represented as INT8 with one E8M0 scale")
     exp=e.astype(np.int16)+shift-4
-    if np.any(exp<0) or np.any(exp>254) or np.any(np.abs(result)>127):
-        raise ValueError("E3M2 group scale outside the lossless INT8 envelope")
     return result.astype(np.int8),exp.astype(np.uint8)
 
 

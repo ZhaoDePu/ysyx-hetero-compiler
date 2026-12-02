@@ -94,8 +94,10 @@ def schedule(jobs,dispatch=ARGV_ISSUE,serialize=False):
         if len(fifo)>=DEPTH:
             posted=max(posted,done[fifo[-DEPTH]])
         waits=set(j.deps)
-        if serialize:
-            waits.update(done)
+        if fifo:
+            waits.add(fifo[-1])
+        if serialize and j.queue!="NET":
+            waits.update(k for q in QUEUES[:-1] for k in history[q])
         # Same-type control queue issues in order. Paired TC targets carry explicit engine IDs.
         resources={("queue",j.queue,j.engine)}
         if j.queue!="SC":
@@ -204,6 +206,9 @@ def verify():
     first=Job("load","LD0",10,(),(a,))
     next_=Job("consume","TC",5,("load",),(b,))
     assert schedule([first,next_],0)[-1][-1]==15
+    a0=Job("first-tc","TC",10,(),(a,),engine=0)
+    b1=Job("second-tc","TC",1,(),(b,),engine=1)
+    assert schedule([a0,b1],0)[-1][-1]==11
     for bad in (Job("x","TC",1,(),(b,)),Job("y","TC",1,("unissued",),()),
                 Job("z","SC",1,(),(Access(0x80000,16,False,True),))):
         try: schedule([first,bad],0)

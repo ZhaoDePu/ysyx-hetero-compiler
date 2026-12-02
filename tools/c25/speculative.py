@@ -56,7 +56,7 @@ def main():
         issued_draft_steps=3*len(counts)+counts.count(3)
         dbytes=issued_draft_steps*a.draft.stat().st_size
         tbytes=len(counts)*a.target.stat().st_size
-        rows.append(dict(prompt=name,rounds=len(counts),matched=len(chosen),delivered=len(chosen),
+        rows.append(dict(prompt=name,rounds=len(counts),matched=len(chosen),draft_accepted=sum(counts),delivered=len(chosen),
                          tau=len(chosen)/len(counts),draft_steps=issued_draft_steps,
                          draft_weight_bytes=dbytes,ideal_batched_target_weight_bytes=tbytes,
                          draft_mover_share_pct=100*dbytes/(tbytes+dbytes),cpu_replay_seconds=sum(elapsed)))
