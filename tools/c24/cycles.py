@@ -173,16 +173,22 @@ def cold_prefill():
 def port_sensitivity():
     for mesh in (4, 8):
         for m in (1, 4):
-            for accesses, label in ((1, "one_operand_vc"), (2, "two_operand_fp32_vc"), (3, "three_operand_fp32_vc")):
-                # 512 bits/group/clock. Assume TC reads one bank row and writes another,
-                # TMA writes another group or reuses a TC-read-only group with 1R1W.
-                need = accesses + 1
-                yield dict(tiles=mesh,m=m,vc_rd_groups_per_cycle=accesses,
-                           tc_rd_groups_per_cycle=1,combined_group_reads=need,
-                           groups_free_for_other_reads=max(0,4-need),config=label,
-                           vc_min_ii_if_only_two_groups=ceil(accesses/2),
-                           tc_vc_rd_fit_4_groups=int(need<=4),
-                           double_buffer_B=2*128*4,row_state_B=128*4)
+            for bits in (16, 32):
+                for operands in (1, 2, 3):
+                    for packed in (False, True):
+                        # Sub-bank packing is a physical layout assumption, not
+                        # another read from one 1R1W bank at a new address.
+                        reads = ceil(16*operands*bits/512) if packed else operands
+                        need = reads + 1  # TC operand read, A broadcast separately.
+                        yield dict(tiles=mesh,m=m,vc_operand_bits=bits,vc_operands=operands,
+                                   packed_same_address=int(packed),vc_rd_groups_per_cycle=reads,
+                                   tc_rd_groups_per_cycle=1,combined_group_reads=need,
+                                   groups_free_for_other_reads=max(0,4-need),
+                                   vc_min_ii_if_only_two_groups=ceil(reads/2),
+                                   vc_write_groups_per_cycle=1,tma_write_groups_per_cycle=1,
+                                   tc_vc_rd_fit_4_groups=int(need<=4),
+                                   double_buffer_B=2*128*4,row_state_B=128*4)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
