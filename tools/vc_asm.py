@@ -10,7 +10,7 @@ NAMES=("END","LOAD","STORE","EXEC","CONST","LOOP","AGAIN","ROWLOAD","ROWSTORE",
 # Encoding is from a12_vc_exec.sv. LOOP=256 selects work_count.
 FIELDS=((), ("r24","u8"),("r24","u8"),("r24","r20","r16","r12","u8:4","u5:3","u3:2"),
         ("r24","u16"),("u9",),(),("r24","u15:1","u8:3"),("r24","u15:1","u8:3"),
-        ("r20",),("s24","u16:1"),("r24","u8"),("r24","r20","r16","r12","u2"))
+        ("r20",),("s24","u16:1"),("r24","u8"),("r24","s20","s16","s12","u2"))
 IMPLICIT={9:10<<8}
 
 

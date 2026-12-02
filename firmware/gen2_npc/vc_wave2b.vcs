@@ -205,16 +205,16 @@ STORE s1 0x4
 STORE s2 0x5
 END
 @topk
-TOPK v0 v0 v0 v0 0x0
+TOPK v0 s0 s0 s0 0x0
 LOAD s2 0x2
 LOOP work
 LOAD s0 0x0
 LOAD s1 0x1
-TOPK v0 v0 v1 v2 0x1
+TOPK v0 s0 s1 s2 0x1
 AGAIN
 LOOP work
 LOAD s1 0x3
-TOPK v0 v0 v1 v0 0x2
+TOPK v0 s0 s1 s0 0x2
 STORE v0 0x4
 AGAIN
 END

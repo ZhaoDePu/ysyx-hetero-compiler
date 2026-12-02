@@ -18,6 +18,7 @@ class Gen2Sdk(unittest.TestCase):
         assert vc_asm.encode("ROWSTORE v2 1 7")==0x82008700
         assert vc_asm.encode("QSUM v4")==0x90400A00
         assert vc_asm.encode("LOAD v0 255")==0x100000ff
+        assert vc_asm.encode("TOPK v0 s0 s1 s2 1")==0xC0012001
         for source in ("LOOP 2\nSKIPZ s0 2\nAGAIN\nLOOP 2\nAGAIN\nEND","LOOP 1\nEND","SKIPZ s1 99\nEND","AGAIN\nEND","ROWSTORE s1 0 0\nEND"):
             with self.assertRaises(ValueError):
                 vc_asm.assemble("@main\n"+source)
