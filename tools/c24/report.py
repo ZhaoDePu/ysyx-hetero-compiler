@@ -41,7 +41,7 @@ def budget(a):
             b == 0 and "六条毛巾在三小时内也应该干了" in score["dry"])
         dry_follow = bool(re.search(dry_re, follow))
         frog = "两栖" in score["amphibian"] and "幼体" in score["amphibian"] and "成体" in score["amphibian"]
-        chair = bool(re.search("十把|10\s*把",score["chairs"]))
+        chair = bool(re.search(r"十把|10\s*把",score["chairs"]))
         good_fib = "6/6" in (d/"fib.numeric").read_text() and "a, b = b, a + b" in score["fib"]
         summary = dict(block=b, short_mean_cosine=mean(float(r["cosine"]) for r in rows),
                        short_worst_abs=max(float(r["max_abs_logit"]) for r in rows),
@@ -127,7 +127,7 @@ def budget(a):
     lines += ["", f"M=4 三任务等轮汇总：全词表 greedy / 采样 τ = **{meta['greedy_151936_m4']:.3f} / {meta['sample_151936_m4']:.3f}**，"
               f"32K 草稿分别为 **{meta['greedy_32768_m4']:.3f} / {meta['sample_32768_m4']:.3f}**。"
               "逐轮接受前缀、总交付、总墙钟和耗时分位数均提供。M=1 对照每轮交付 1 token，greedy 与每档投机共同长度的输出 ID 均一致。CPU 软件时延用于复现该实验，不能作为芯片延迟。",
-              "建议保留全词表目标校正。草稿可以裁词表，但固定前 32K 会把较大 ID 的中日韩 token 从候选集中移除，应把分词覆盖率和域内接受率一起验收。以下对 15 tok/s 的需求是模型门槛，真实 27B MTP τ 仍待实测。", "",
+              "建议保留全词表目标校正。草稿可以裁词表，但固定前 32K 会把较大 ID 的中日韩 token 从候选集中移除，应把分词覆盖率和域内接受率一起验收。在同 hidden 和编码下，32,768/151,936 约为 21.6% 的草稿 head 行数，实际草稿时延还要计入骨干与重排。248K 词表及其 MTP 本轮未加载。以下对 15 tok/s 的需求是模型门槛，真实 27B MTP τ 仍待实测。", "",
               "## 4. Tile 周期模型与 1.5B 校准", "",
               "每 Tile 2×16×16 DOT4、F=1/2，带宽取每 Tile AXI 与 109.2/163.8 GB/s 的较小值。27B shape 采用 48 DN +16 GQA，4 KV / 24 Q / D256，权重规模由 16.38 GB 流量口径反算，KV8 尺度另计。纯 GQA 采用 64 层、48 Q、D256，并分别比较 8 KV 与 4 KV。这里的 Q 头和层均匀分配是假设。模型按层生成每 Tile 启停拍和服务量，重叠预算按可用时隙敏感性扫描。",
               "", "| SS 501 MHz、32K | Tile | M | 四拍、无重叠，DN 占比 | 四拍、15% 时隙，DN 占比 | 六拍、5% 时隙，DN 占比 | 四拍 15% 轮耗时 | 所需 τ @15 tok/s |",
@@ -142,7 +142,19 @@ def budget(a):
                 exposure=" | ".join(f"{float(ss[k]['dn_exposed_pct']):.2f}%" for k in
                                     ("no-overlap","ports-ok","port-contention"))
                 lines.append(f"| {name} | {count} | {m} | {exposure} | {float(good['wall_ms']):.2f} ms | {float(good['tau_needed_for_15']):.3f} |")
+    what_if = []
+    for r in tiles:
+        if (r["clock_mhz"],r["ctx"],r["fold"],r["batch"],r["scenario"]) != ("501","32768","2","4","ports-ok"):
+            continue
+        for mode in ("greedy","sample"):
+            for vocab in (151936,32768):
+                tau=meta[f"{mode}_{vocab}_m4"]
+                what_if.append(dict(model=r["model"],tiles=r["tiles"],mode=mode,draft_vocab=vocab,
+                                    proxy_tau=tau,required_tau=float(r["tau_needed_for_15"]),
+                                    conditional_27b_tps=tau*1000/float(r["wall_ms"])))
+    table(a/"tau-27b-what-if.csv",what_if)
     lines += ["",
+              "把代理 τ 代入 27B 轮耗时的敏感性对照见 tau-27b-what-if.csv，其中未加真实 MTP 草稿成本。",
               "8-Tile 约 2% 和 4-Tile 约 12% 均受 SRAM 仲裁、发射机会和 DN 行驻留影响。15% 可用时隙的理想场景能压下暴露，六拍/5% 场景会显著越线。需要每组 512 bit 1R1W 端口冲突计数，不能用 4 组的总带宽代替冲突验证。建议两组分开承载 VC 指令的输入行、TC 顺序读占一组，另一组留给 TMA/跨层状态流。第三个 FP32 operand 应优先来自寄存器。16 lane 的 3 路 FP32 读在两组可见时最小 II=2，三路读与 TC 单路读在四组下占满所有读位。2 路 BF16 连续打包可共用一个 512-bit 读请求，若源地址不同则仍需要独立读位。TMA 与 VC 的写位置也要分开分配。每行 state 512 B，硬件行双缓冲 1 KiB。",
               "完整 SS/TT、8K/32K、F=1/2 账本另附。2K 冷 Prefill 单列，16 行一批且 F=1，DOT 与每 Tile 16 路 Scale-MAC 中取较慢者。这里只含当前模型的分块、状态与存储调度假设，硬件 27B 的冷 TTFT 与逐 token P95 均待真实样片或 RTL 验收。",
               "", "| 2K 冷 Prefill | Tile | SS 501 MHz | TT 705 MHz |", "|---|---:|---:|---:|"]
@@ -165,7 +177,7 @@ def budget(a):
               "",
               "v14 结果以 C23 量化投影形状、C22C Op14 归因和三口搬运假设校准。新 TC Scale‑MAC 不落 SRAM 部分和，仍读取逐组尺度。输出流保持冻结 Q24×Q16 系数、逐组遇半远离零、累加顺序与最终饱和。Gen2 16 位尾数对旧合同是否无损需做独立对拍。每拍 16 路 × 4 B 权重尺度正好占满 512-bit 组读口，应在 TC 内广播 A scale；发布前验证 F=2、M=8，模型显示 16 lane 的服务尾时可增至 12.08 ms @501 MHz。", "",
               "## 证据与复现", "",
-              "原始数据包含真实首步 logits、生成文本、接受前缀、DN 漂移、全 Tile trace、SRAM 端口及逐投影账本。私有 C overlay 取 C23 源码的副本。199 项历史单测、24 组独立 PV 边界向量及冻结 2K RoPE 校验通过。候选仅提交 tools/c24 中的小文件。"]
+              "原始数据包含真实首步 logits、生成文本、接受前缀、DN 漂移、全 Tile trace、SRAM 端口及逐投影账本。私有 C overlay 取 C23 源码的副本。199 项历史单测、24 组独立 PV 边界向量及冻结 2K RoPE 校验通过。DN 参考器 ASan/UBSan 与优化版 CSV 对照通过。候选仅提交 tools/c24 中的小文件。"]
     return lines, meta
 
 def main():
