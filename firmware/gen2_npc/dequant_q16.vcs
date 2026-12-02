@@ -1,0 +1,10 @@
+# Slot 0: signed A8 codes sign-extended into i32 lanes.
+# Slot 1: single scale in Q16 integers. Result i32 in slot 2.
+# Clamp input |scale| <= 0x1000000 so signed product fits.
+@dequant_q16
+LOAD v0 0
+LOAD s0 1
+CONST s1 0
+EXEC v1 v0 s0 s1 4 0 0
+STORE v1 2
+END
