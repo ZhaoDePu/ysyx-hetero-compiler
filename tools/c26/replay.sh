@@ -13,8 +13,13 @@ p="$root/rtl"
 iverilog -g2012 -s tb_tc_pack -o tc.vvp "$p/zu15eg_dot_pair.sv" "$p"/a12_tc_{scale,unpack,pe_array,core,wave1}.sv "$tc_bench"
 iverilog -g2012 -I. -DSYNTHESIS -s tb_q35_vc -o add.vvp "${sources[@]}" "$(dirname "$tc_bench")/tb_q35_vc.sv"
 for case in "$vectors"/*/*/; do
-  [ -f "$case/vc_macro.vec" ] || continue
-  cp "$case/vc_macro.vec" vc_macro.vec
+  if [ -f "$case/vc_macro.vec.gz" ]; then
+    gzip -dc "$case/vc_macro.vec.gz" > vc_macro.vec
+  elif [ -f "$case/vc_macro.vec" ]; then
+    cp "$case/vc_macro.vec" vc_macro.vec
+  else
+    continue
+  fi
   printf '%s\n' "$case"
   timeout 240 vvp simv +FORMAT=3 +FOLD +SERIAL
   for tile in "$case"/*/; do
