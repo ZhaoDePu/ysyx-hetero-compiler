@@ -110,10 +110,10 @@ def main():
         assert len(read(d/f"shortlist/{size}/f{f}/experiments.csv"))==12
     sections=[
         "# Valence-C C27 截断草稿头、K smoothing 与 Tile Fuzz",
-        f"**候选。** 四组官方权重镜像的 32K 草稿共 {n_exact}/{n_exact} 个贪心输出逐 token 一致，提交后的 DeltaNet、卷积和 KV 状态逐字节一致。320 个合法软件程序与 48 个冻结 RTL 子集程序通过。Z15 吞吐为建模结果。\n\n分支 `feat/c27-shortlist-mtp-and-fuzz`，提交 `{a.git_sha}`，基线 C26 `898dafa3e8b3a514d6a51e6ea04be9fe8c3ea59b`。",
+        f"**候选。** 四组官方权重镜像的 32K 草稿共 {n_exact}/{n_exact} 个贪心输出逐 token 一致，提交后的 DeltaNet、卷积和 KV 状态数组逐元素一致。320 个合法软件程序与 48 个冻结 RTL 子集程序通过。Z15 吞吐为建模结果。\n\n分支 `feat/c27-shortlist-mtp-and-fuzz`，提交 `{a.git_sha}`，基线 C26 `898dafa3e8b3a514d6a51e6ea04be9fe8c3ea59b`。",
         "## 32K 草稿头与原生 MTP",
         f"Qwen3.5-0.8B 官方 ModelScope 文件修订 `05f056712f8c582c8708395156518d963b46fb29`，safetensors SHA-256 `04b1c301231dd422b8860db31311ab2721511346a32cb1e079c4c4e5f1fe4696`。2B 文件修订 `5bc562c789648e2cd69b2377526939f5f72060e9`，SHA-256 `aa33250c4fc64891ddfaba3a314fd9542ea371843c387178b425fbcc5ed680b1`。复用 C26 的实际 W4+zp 与 MXFP4 权重及 C99 Scale-MAC。每组用 p1、p2、fib 各验证 3 轮、K=1–4。完整词表档复用 C26 原始结果。",
-        f"词表冻结前先统计独立 C23 校准文本及固定代码样本，再以官方 BPE ID 顺序补齐未观察 token。按全局 ID 顺序打包，保持同分取最小 ID，排除特殊 token。每次草稿验证截断头的全部 32,768 项 logits 与完整草稿头对应通道逐位相同。验证器始终使用 248,320 个词表槽。按草稿候选统计，原完整草稿 Top-1 命中 {draft_hits}/{draft_total}，验证期完整目标 Top-1 命中 {target_hits}/{target_total}。目标贪心解码与状态回滚已验证。保分布采样留待验证。",
+        f"词表冻结前先统计独立 C23 校准文本及固定代码样本，再以官方 BPE ID 顺序补齐未观察 token。按全局 ID 顺序打包，保持同分取最小 ID，排除特殊 token。每次草稿验证截断头的全部 32,768 项 logits 与完整草稿头对应通道逐元素一致。验证器始终使用 248,320 个词表槽。按草稿候选统计，原完整草稿 Top-1 命中 {draft_hits}/{draft_total}，验证期完整目标 Top-1 命中 {target_hits}/{target_total}。目标贪心解码与状态回滚已验证。保分布采样留待验证。",
         "下表流量比例计入提交时的草稿 KV 重建及拒绝后的目标重跑，不能直接与 C26 仅计算草稿预测的 22.5%–57.1% 相减。速度列为 128 上下文、8.16 GB/s 聚合预算。每行速度范围从 TC、VC、DMA 完全串行到按阶段允许独立引擎重叠。",
         table(["模型","权重","草稿头","K","τ","草稿命中","目标命中","贪心一致","头字节","草稿流量","模型 tok/s"],summaries),
         table(["模型","权重","完整→32K 最优 K","M=1 tok/s","完整草稿 tok/s","32K 草稿 tok/s","32K 较完整 / 较 M=1"],[
@@ -128,7 +128,7 @@ def main():
         "A1 用双 LD 和单 ST 描述符实测值，A2 用其实测传输段上界。B1/B2 为 TMA v2 假设，按 3×128 bit×200 MHz 的 85%/100% 纯读极限作共享读写预算。C1/C2 沿用理想 10/12 GB/s 历史假设。DeltaNet 状态读写、KV 追加、拒绝重跑和草稿 KV 重建分别计费。模型从各段计算、DMA 完全串行到允许计算和 DMA 完全重叠，未计真实板上争用或调度控制开销。每列按其保守端点选该类最佳 K。CSV 另有 2K、8K 及全部 K。表中单位为 tok/s，斜线后为 K，0 表示 M=1。",
         table(["模型","权重","上下文","路径","A1 v1 实测","A2 v1 包络","B1 8.16","B2 9.60","C1 10","C2 12"],prediction),
         "## VQ 自动等待与 Tile Fuzz",
-        f"由 SRAM/DDR 半开区间推导 RAW、WAR、WAW，取每个异队依赖的最近生产票。多于三路时发 FENCE。合流比较每队发射次数及相对等待编码。320 个合法程序覆盖七队列和 {64} 条随机选择的平衡分支，另拒绝 32 个越界程序和 16 个票号不平衡分支。冻结 RTL 的 48 个子集程序覆盖 LD0/LD1/ST；每程序逐字节比较 24,576 B SRAM 与 32,768 B DDR，共 {count_rtl*57344:,} B，观测到 {reordered} 次 AXI 返回倒序。RTL 单独通过 MPU 无副作用、前向等待拒收，以及旧 epoch 迟到读回与新 epoch 新票号隔离检查。",
+        f"由 SRAM/DDR 半开区间推导 RAW、WAR、WAW，取每个异队依赖的最近生产票。多于三路时发 FENCE。合流比较每队发射次数及相对等待编码。320 个合法程序覆盖七队列和 64 条随机选择的平衡分支，另拒绝 32 个越界程序和 16 个票号不平衡分支。冻结 RTL 的 48 个子集程序覆盖 LD0/LD1/ST；每程序逐字节比较 24,576 B SRAM 与 32,768 B DDR，共 {count_rtl*57344:,} B，观测到 {reordered} 次 AXI 返回倒序。RTL 单独通过 MPU 无副作用、前向等待拒收，以及旧 epoch 迟到读回与新 epoch 新票号隔离检查。",
         f"TC、VC、SC、NET 压力使用明确的架构级操作子集。全软件回归 {unit}/{unit}。本轮的 RTL 随机覆盖量对应 VQ/TMA 子集。软件调度和黄金内存结束态的对拍思路参考 [openTPU](https://github.com/FeSens/openTPU)。",
         "## 交付与证据边界",
         f"Windows 工具包 `D:/VMshare/z15-gen2-bringup-kit/c27-toolkit/`。远端归档 `xu4090:{d}/` 包含原始对拍、全部四个草稿头和逐文件 SHA-256。权重与 RTL 交接只读使用。TMA v2、物理板卡以及完整 TC/VC/SC 的 RTL Fuzz 扩展尚无实测。",
