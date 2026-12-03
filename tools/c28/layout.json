@@ -1,0 +1,12 @@
+{
+  "bank_bytes": 524288,
+  "banks": 4,
+  "alignment": 64,
+  "groups": [
+    [["tcm","0x4000"],["active","0x1c000"],["conv","0x14000"],["dn","0x4000"]],
+    [["weight0","0x40000"],["a0","0x8000"],["out0","0x18000"]],
+    [["weight1","0x40000"],["a1","0x8000"],["out1","0x18000"]],
+    [["kv8","0x40000"],["vc","0x20000"],["sc","0x20000"]]
+  ],
+  "npc": {"code_bytes":1024,"header_bytes":128,"record_bytes":64,"record_limit":238}
+}
