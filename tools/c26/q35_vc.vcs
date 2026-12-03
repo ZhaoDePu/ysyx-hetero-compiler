@@ -1,0 +1,41 @@
+# I/O is 16-bit lane mask over 16 FP32 lanes. All 32-bit output values.
+# Alpha = exp(-exp(A_log) * softplus(a + dt_bias)); beta = sigmoid(b).
+# slot 2 stores -exp(A_log) computed once from immutable checkpoint weights.
+@q35_alpha_beta
+LOAD v0 0
+LOAD v1 1
+LOAD v2 2
+LOAD v3 3
+EXEC v0 v0 v1 v0 0 0 0
+EXEC v0 v0 v0 v0 6 4 0
+EXEC v0 v0 v2 v0 1 0 0
+EXEC v0 v0 v0 v0 6 0 0
+STORE v0 4
+EXEC v3 v3 v3 v3 6 3 0
+STORE v3 5
+END
+# Four per-channel depthwise taps and four per-channel coefficients.
+# Firmware selects a vector of channels per job; the short window is causal.
+@q35_conv_silu
+LOAD v0 0
+LOAD v1 4
+EXEC v2 v0 v1 v0 1 0 0
+LOAD v0 1
+LOAD v1 5
+EXEC v2 v0 v1 v2 2 0 0
+LOAD v0 2
+LOAD v1 6
+EXEC v2 v0 v1 v2 2 0 0
+LOAD v0 3
+LOAD v1 7
+EXEC v2 v0 v1 v2 2 0 0
+EXEC v2 v2 v2 v2 6 5 0
+STORE v2 8
+END
+# Post-gate gamma or attention output gate mix, one 16-lane chunk.
+@q35_mul
+LOAD v0 0
+LOAD v1 1
+EXEC v2 v0 v1 v0 1 0 0
+STORE v2 2
+END
