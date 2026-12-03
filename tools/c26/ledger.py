@@ -125,10 +125,12 @@ def main():
                         baseline_lo,baseline_hi,*_=pipeline(c,m,ctx,1,0,bw)
                         restored_lo=lo+math.ceil(baseline_lo*replay) if replay is not None else 0
                         restored_hi=hi+math.ceil(baseline_hi*replay) if replay is not None else 0
+                        draft_bytes=k*(m["payload"]["mtp"]+hb+(ctx+1)*stride)
                         rates.append(dict(model=size,fmt=f,ctx=ctx,k=k,bw_GB_s=bw/1e9,
                                           fit=peak<=POOL,tau=tau,low_cycles=lo,high_cycles=hi,replayed_tokens_per_round=replay,
                                           tc_cycles=tc,vc_cycles=vc,transfer_bytes=traffic,
-                                          mtp_incremental_head_bytes=hb*k,
+                                          mtp_incremental_head_bytes=hb*k,mtp_traffic_bytes=draft_bytes,
+                                          mtp_traffic_pct=100*draft_bytes/traffic,
                                           low_tps=tau*CLOCK/hi if tau else "",high_tps=tau*CLOCK/lo if tau else "",
                                           restore_low_tps=tau*CLOCK/restored_hi if tau else "",
                                           restore_high_tps=tau*CLOCK/restored_lo if tau else "",
@@ -142,7 +144,7 @@ def main():
                     peak=m["bytes"]+layers*g*ctx+128*MIB
                     rates.append(dict(model=f"Q25-{name}",fmt=fmt,ctx=ctx,k=0,bw_GB_s=bw/1e9,fit=peak<=POOL,tau=1.0,
                                       low_cycles=cycles,high_cycles=cycles,replayed_tokens_per_round=0,tc_cycles="",vc_cycles="",transfer_bytes="",
-                                      mtp_incremental_head_bytes=0,low_tps=CLOCK/cycles,high_tps=CLOCK/cycles,
+                                      mtp_incremental_head_bytes=0,mtp_traffic_bytes=0,mtp_traffic_pct=0,low_tps=CLOCK/cycles,high_tps=CLOCK/cycles,
                                       restore_low_tps=CLOCK/cycles,restore_high_tps=CLOCK/cycles,
                                       evidence="C25 macro scheduler baseline, context extrapolation"))
     write(a.archive/"memory.csv",memory)

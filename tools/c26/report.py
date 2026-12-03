@@ -162,6 +162,13 @@ def main():
                "另有实测拒绝率驱动的重放列，尚未计 draft KV 重新拼接开销。短提示实测 MTP τ 外推至各上下文只是性能假设。"
                "完整 128/2K/8K/32K、10/12 GB/s、K=0..4 均列 cycles.csv。K=0 对应 M=1。"
                "Qwen2.5 的 M=1 对照来自既有 C25 调度模型，和 Qwen3.5 宏周期采用不同实现口径。"))
+    traffic=[]
+    for sz in ("0.8B","2B"):
+        for f in ("1","2"):
+            rows=[x for x in rows_cyc if (x["model"],x["fmt"],x["ctx"],x["bw_GB_s"])==(sz,f,"128","12.0")]
+            traffic.append((sz,f,*[fmt(next(r["mtp_traffic_pct"] for r in rows if r["k"]==str(k)),2) for k in range(1,5)]))
+    table(oo,("128 ctx","格式","K1 草稿流量 %","K2 %","K3 %","K4 %"),traffic)
+    oo.append("草稿流量含共享词表头重读、MTP 权重和预取 KV8。C25B 外挂草稿的约 52% 采用权重搬运分母，本表分母还含目标 KV 和状态流量。")
     ret=[]
     for m in ("Q25-0.5B","0.8B","Q25-1.5B","2B"):
         for f in ("1","2"):
