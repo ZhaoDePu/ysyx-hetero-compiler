@@ -6,7 +6,8 @@ import random
 import struct
 import hashlib
 
-from tools.c27.waits import Access, Command, compile_waits, check_branches
+from firmware.gen2_npc.build import tma
+from tools.c27.waits import Access, Command, compile_waits, check_branches, tma_footprint
 
 BEAT=64
 DROWS=512
@@ -20,20 +21,15 @@ QOPS=("ld","ld","st","tc","vc","sc","net")
 def footprint(op,a,b,n):
     if min(a,b)<0 or n<1:
         raise ValueError("negative address or nonpositive length")
-    length=n*BEAT
-    s=lambda x,l,w: Access("sram",SBASE+64*x,l,w)
-    d=lambda x,l,w: Access("ddr",DDR_BASE+64*x,l,w)
-    if op=="ld":
-        if not (a+n<=DROWS and b+n<=SROWS):
-            raise ValueError("MPU/region reject")
-        return d(a,length,False),s(b,length,True)
-    if op=="st":
-        if not (a+n<=SROWS and b+n<=DROWS):
-            raise ValueError("MPU/region reject")
-        return s(a,length,False),d(b,length,True)
+    if op in ("ld","st"):
+        external,local=(a,b) if op=="ld" else (b,a)
+        if local+n>SROWS:
+            raise ValueError("local test memory range reject")
+        desc=tma(DDR_BASE,external*BEAT,SBASE+local*BEAT,n)
+        return tma_footprint(0 if op=="ld" else 2,desc,{0:(DDR_BASE,DDR_BASE+DROWS*BEAT)})
     if not (0<=a<SROWS and 0<=b<SROWS and n==1):
         raise ValueError("bad compute state extent")
-    return s(a,64,False),s(b,64,True)
+    return Access("sram",SBASE+BEAT*a,BEAT),Access("sram",SBASE+BEAT*b,BEAT,True)
 
 
 def effect(ddr,sram,op,a,b,n):

@@ -28,3 +28,5 @@ Python 参考器使用 NumPy，真实文本路径使用 `tokenizers`。生成的
 ```
 
 也支持 `{"branches": [[...], [...]], "suffix": [...]}`。每个命令可用 `"after":["name"]` 显式约束非内存依赖。Fuzz 使用限定的可执行操作集。Icarus 路径只验证真实 VQ 与 TMA 模块，以及整个测试内存窗口的最终内容。
+
+TMA 命令可提供 `descriptor` 和程序级 `mpu` 半开区间，直接解析 v1 位字段。动态 ring、page、expert 参数通过 `bindings` 传入，要求在该 epoch 内稳定。矩形跨度保守保留行间空洞。TC、VC、SC、NET 的可见足迹由上游 IR 提供。使用 `--firmware-records output.bin` 可发射线性程序的 Gen2 64 B 记录，并由调用方按执行语义添加末尾 Fence。
