@@ -28,7 +28,7 @@ extern "C" void npc_trace_exception(int cause) { npc_last_exception = cause; }
 namespace {
 constexpr uint64_t base = 0x800000000ull;
 constexpr uint64_t default_result_offset = 0x1000000;
-constexpr uint64_t ddr_size = 0x2010000;
+constexpr uint64_t ddr_size = 0x4000000;
 constexpr unsigned line = 64;
 
 using Bytes = std::vector<uint8_t>;
@@ -150,7 +150,7 @@ int main(int argc,char** argv) try {
     uint64_t last_b=0, vc_busy=0, tma_busy=0, vc_tma_overlap=0, tc_tma_overlap=0, npc_active=0, vc_tc_overlap=0;
     int read_in_progress=-1;
     bool failing_b_accepted=false, mailbox_mismatch=false;
-    for (uint64_t cycles=1; cycles<6000000; ++cycles) {
+    for (uint64_t cycles=1; cycles<20000000; ++cycles) {
         t.arready=1;
         t.awready=wq.size()<32;
         t.wready=!wq.empty();
