@@ -68,16 +68,29 @@ hot_compute:
     jal x9,hot_tc
     andi x6,x13,255
     addi x10,x0,1
+#ifdef C39_TURBO
+    beq x6,x10,hot_ack_tail
+#else
     beq x6,x10,hot_done
+#endif
     srli x8,x13,8
     andi x8,x8,2
     addi x8,x8,1
     jal x9,hot_tc
+#ifdef C39_TURBO
+    jal x4,hot_ack
+    jal x4,hot_ack
+#endif
     andi x6,x13,255
     addi x10,x0,2
     beq x6,x10,hot_done
     addi x13,x13,510
     jal x0,hot_pair
+#ifdef C39_TURBO
+    jal x0,hot_done
+hot_ack_tail:
+    jal x4,hot_ack
+#endif
 hot_done:
     fence 8
     addi x13,x0,0
@@ -91,9 +104,15 @@ hot_done:
     sw x10,96(x1)
     addi x10,x14,1024*\queue
     sw x10,64(x1)
+#ifdef C39_TURBO
+    .if \queue == 0
+#endif
     lw x10,36(x2)
     sw x10,68(x1)
     sw x0,72(x1)
+#ifdef C39_TURBO
+    .endif
+#endif
     lw x10,\base+12(x11)
     andi x6,x8,2
     .if \queue == 0
@@ -108,14 +127,28 @@ hot_done:
     slli x6,x6,\bankshift
     or x10,x10,x6
     sw x10,76(x1)
+#ifdef C39_TURBO
+    .if \queue == 0
+    sw x0,80(x1)
+    sw x0,84(x1)
+    sw x0,88(x1)
+    sw x0,92(x1)
+    .else
+    lui x10,0x120
+#else
     lw x10,\base+16(x11)
+#endif
     sw x10,80(x1)
     lw x10,\base+20(x11)
     sw x10,84(x1)
     lw x10,\base+24(x11)
     sw x10,88(x1)
+#ifdef C39_TURBO
+    .endif
+#else
     lw x10,\base+28(x11)
     sw x10,92(x1)
+#endif
     sw x0,100(x1)
 .endm
 
@@ -131,9 +164,15 @@ hot_tc:
     andi x8,x8,1
     srli x12,x13,8
     add x12,x12,x8
+#ifdef C39_TURBO
+    bne x8,x0,hot_tc_low
+#endif
     lui x10,0x10
     addi x10,x10,219
     sw x10,96(x1)
+#ifdef C39_TURBO
+hot_tc_low:
+#endif
     lw x10,0(x7)
     sw x10,64(x1)
     lw x10,4(x7)
@@ -143,6 +182,9 @@ hot_tc:
     lw x10,12(x7)
     add x10,x10,x12
     sw x10,76(x1)
+#ifdef C39_TURBO
+    bne x8,x0,hot_tc_push
+#endif
     lw x10,16(x7)
     sw x10,80(x1)
     lw x10,20(x7)
@@ -151,6 +193,27 @@ hot_tc:
     sw x10,88(x1)
     lw x10,28(x7)
     sw x10,92(x1)
+#ifdef C39_TURBO
+hot_tc_push:
+#endif
     sw x0,100(x1)
+#ifndef C39_TURBO
     jal x4,ack
+#endif
     jalr x0,0(x9)
+#ifdef C39_TURBO
+
+/* The mailbox holds the result, epoch and sequence until valid ACK.
+ * Read the data only for jobs whose result is consumed by NPC. */
+hot_ack:
+    lw x10,136(x1)
+    beq x10,x0,hot_ack
+    lw x6,144(x1)
+    lw x12,148(x1)
+    addi x5,x5,1
+    bne x5,x12,fault
+    sw x6,152(x1)
+    sw x12,156(x1)
+    jalr x0,0(x4)
+
+#endif

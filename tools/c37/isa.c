@@ -19,6 +19,7 @@ struct cpu {
     layer_fn layer;
     void *opaque;
     uint32_t next_layer;
+    unsigned held_tc, pending_tc;
     struct load_span recent[2][2];
 #ifndef C37_LIBRARY
     uint64_t *pc_count;
@@ -108,8 +109,14 @@ static int retire(struct cpu *c)
         }
     }
     if(q==3 || (q==4 && !bits(d,66,1) && bits(d,64,1))) {
-        if(c->ack!=c->seq) return -1;
+        if(c->ack!=c->seq) {
+            if(q!=3 || !c->held_tc || c->pending_tc || control!=UINT32_C(0x100db)) return -1;
+            c->pending_tc=1;
+            ++c->queues[q];
+            return 0;
+        }
         ++c->seq;
+        c->held_tc=q==3;
         c->mail=0;
         if(q==4 && !bits(d,65,1)) {
             if(c->layer) {
@@ -148,6 +155,12 @@ static int store(struct cpu *c,uint32_t at,uint32_t x)
     if(r==39) {
         if(c->io[38]!=2 || x!=c->seq || c->ack+1!=x) return -1;
         c->ack=x;
+        c->held_tc=c->pending_tc;
+        if(c->pending_tc) {
+            c->pending_tc=0;
+            ++c->seq;
+            c->mail=0;
+        }
     }
     return 0;
 }
