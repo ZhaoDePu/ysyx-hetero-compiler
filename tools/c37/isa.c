@@ -11,6 +11,7 @@
 typedef int (*layer_fn)(void *,uint32_t,uint32_t *);
 
 enum { TCM=16384, IO=0x10000000, SRAM_BEGIN=0x4000, SRAM_LIMIT=0x200000 };
+struct load_span { uint32_t at; uint64_t bytes; };
 struct cpu {
     uint8_t code[TCM];
     uint32_t pc,reg[16],io[40],caps,seq,ack,mail,neg,starts;
@@ -18,6 +19,11 @@ struct cpu {
     layer_fn layer;
     void *opaque;
     uint32_t next_layer;
+    struct load_span recent[2][2];
+#ifndef C37_LIBRARY
+    uint64_t *pc_count;
+    uint64_t stage_instructions[25];
+#endif
 };
 
 static uint32_t word(const uint8_t *p)
@@ -49,16 +55,31 @@ static int disjoint(uint32_t a,uint64_t an,uint32_t b,uint64_t bn)
 
 static int retire(struct cpu *c)
 {
-    const uint32_t q=c->io[24],*d=c->io+16;
-    if(q>4 || c->io[27] || c->io[28] || c->io[29] || c->io[30]) return -1;
+    const uint32_t control=c->io[24],q=control&7u,*d=c->io+16;
+    if(q>4 || c->io[29] || c->io[30]) return -1;
+    if(control!=q) {
+        /* Two relative dependencies on LD0 and LD1. Each must land in the
+         * queue's two-deep prefetch history and cover the TC operand. */
+        if(q!=3 || control!=UINT32_C(0x100db)) return -1;
+        for(unsigned port=0;port<2;++port) {
+            const unsigned delta=c->io[27+port];
+            if(!delta || delta>2 || delta>c->queues[port]) return -1;
+            const struct load_span *rise=&c->recent[port][(c->queues[port]-delta)&1];
+            const uint32_t at=bits(d,port?0:44,22);
+            const uint64_t groups=1u+bits(d,163,10);
+            const uint64_t needed=port?groups*192-64:groups*1152-128;
+            if(at<rise->at || (uint64_t)(at-rise->at)+needed>rise->bytes) return -1;
+        }
+    }
     if(q<3) {
         const uint64_t at=((uint64_t)bits(d,32,16)<<32)|d[0];
         const uint64_t ext=at+bits(d,48,32);
         const unsigned bytes=64*(1+bits(d,102,12)), rows=1+bits(d,114,12), planes=1+bits(d,126,12);
         const uint64_t external=rect(rows,bits(d,138,24),bytes)+rect(planes,bits(d,162,24),0);
         const uint64_t local=rect(rows,bits(d,186,22),bytes)+rect(planes,bits(d,208,22),0);
-        if(ext<c->base || ext-c->base>c->span || external>c->span-(ext-c->base)
+        if((ext&63u) || ext<c->base || ext-c->base>c->span || external>c->span-(ext-c->base)
            || !in_sram(bits(d,80,22),local) || (d[7]&0xffffffc0u)) return -1;
+        if(q<2) c->recent[q][c->queues[q]&1]=(struct load_span){bits(d,80,22),local};
         uint64_t *n=q==2 ? &c->write:&c->read;
         *n+=(uint64_t)bytes*rows*planes;
     } else if(q==3) {
@@ -140,6 +161,13 @@ static int step(struct cpu *c)
 {
     uint32_t w=0;
     if(c->pc>=TCM || load(c,c->pc,&w)) return -1;
+#ifndef C37_LIBRARY
+    if(c->pc_count) {
+        if(c->reg[15]>=25) return -1;
+        ++c->pc_count[c->pc/4];
+        ++c->stage_instructions[c->reg[15]];
+    }
+#endif
     const unsigned o=w&127u, r=(w>>7)&31u, f=(w>>12)&7u, a=(w>>15)&31u, b=(w>>20)&31u;
     const uint32_t A=c->reg[a&15],B=c->reg[b&15];
     const int32_t delta=sign(w>>20,12);
@@ -151,7 +179,10 @@ static int step(struct cpu *c)
         switch(f) {
         case 0: dst=A+delta; break;
         case 1: dst=A<<(b&31); break;
+        case 3: dst=A<(uint32_t)delta; break;
+        case 4: dst=A^(uint32_t)delta; break;
         case 5: dst=A>>(b&31); break;
+        case 6: dst=A|(uint32_t)delta; break;
         case 7: dst=A&(uint32_t)delta; break;
         default: return -1;
         }
@@ -225,6 +256,8 @@ int main(int argc,char **argv)
     c.span=strtoull(argv[3],NULL,0);
     c.caps=argc==5?(uint32_t)strtoul(argv[4],NULL,0):0x3efu;
     c.starts=1;
+    uint64_t profile[TCM/4]={0};
+    if(getenv("C38_ISA_PROFILE")) c.pc_count=profile;
     while(c.clocks++<100000000) {
         const int rc=step(&c);
         if(rc==1 && c.ack==c.seq && c.fences && c.queues[3] && c.quant_batches) {
@@ -234,6 +267,17 @@ int main(int argc,char **argv)
                    ",\"read_bytes\":%" PRIu64 ",\"write_bytes\":%" PRIu64 ",\"mailbox_acks\":%u}\n",
                    c.starts,c.clocks,c.queues[0],c.queues[1],c.queues[2],c.queues[3],c.queues[4],
                    c.quant_batches,(uint64_t)c.neg,c.read,c.write,c.ack);
+            if(c.pc_count) {
+                printf("{\"event\":\"instruction_profile\",\"stage\":[");
+                for(unsigned i=0;i<25;++i) printf("%s%" PRIu64,i?",":"",c.stage_instructions[i]);
+                printf("],\"pc\":[");
+                int sep=0;
+                for(unsigned i=0;i<TCM/4;++i) if(profile[i]) {
+                    printf("%s[%u,%" PRIu64 "]",sep?",":"",i*4,profile[i]);
+                    sep=1;
+                }
+                puts("]}");
+            }
             return 0;
         }
         if(rc) break;

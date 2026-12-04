@@ -195,7 +195,7 @@ int main(int argc,char **arg)
     }
     struct options o={0};
     uint64_t last;
-    if(argc==2 && !strcmp(arg[1],"--version")) {puts("valence_gen2_e2e Gen2.2 C37");return 0;}
+    if(argc==2 && !strcmp(arg[1],"--version")) {puts("valence_gen2_e2e Gen2.2 C37/C38");return 0;}
     int check_plan=argc>1 && !strcmp(arg[1],"--check-plan");
     if(check_plan) {
         /* Reuse the ordinary parsing and DDR aperture rules for the offline audit. */

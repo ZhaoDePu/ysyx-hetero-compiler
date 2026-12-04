@@ -98,14 +98,18 @@ def image(obj, root, *, base, span, bank, pos):
     historic=(root/"history.recipe").read_bytes() if d.get("context_ready") else b""
     if not historic and pos or historic and not 0<=pos<128:
         raise ValueError("position outside the linked firmware contract")
-    params_bytes=80 if historic else 72
+    hot=(root/"hot.bin").read_bytes() if (root/"hot.bin").is_file() else b""
+    params_bytes=(80 if historic else 72)+(4 if hot else 0)
+    if hot and not historic:
+        raise ValueError("native hot templates require the dynamic context header")
     c31l_at=data_at+params_bytes
     dict_at=c31l_at+len(table)
     dn_at=dict_at+len(dictionary)
     attn_at=dn_at+len(dn)
     head_at=attn_at+len(attn)
     history_at=head_at+len(head)
-    end=history_at+len(historic)
+    hot_at=align(history_at+len(historic))
+    end=hot_at+len(hot) if hot else history_at+len(historic)
     hi=(data_at+2048)>>12
     if [read_instruction(text,x) for x in (0,4,8)]!=[0x00004137,0x00000537,0x00050513]:
         raise ValueError("unexpected RV32E entry stub")
@@ -116,6 +120,8 @@ def image(obj, root, *, base, span, bank, pos):
                      dictionary_bytes=len(dictionary),recipe_bytes=len(dn)+len(attn)+len(head)+len(historic),
                      stack_reserved_bytes=stack,required_bytes=align(end)+stack,
                      param_offset=data_at)
+    if hot:
+        code_record["hot_template_bytes"]=len(hot)
     if align(end)+stack>MAX_TCM:
         raise ValueError(f"TCM capacity exceeded: {code_record}")
     params=struct.pack("<18I",0x50373343,c31l_at,dict_at,len(dictionary)//4,dn_at,attn_at,head_at,
@@ -123,7 +129,11 @@ def image(obj, root, *, base, span, bank, pos):
                        d["hidden"],d["second_hidden"],d["state"],d["kv"],bank,pos)
     if historic:
         params+=struct.pack("<II",history_at,d["theta"])
+    if hot:
+        params+=struct.pack("<I",hot_at)
     data=text.ljust(data_at,b"\0")+params+table+dictionary+dn+attn+head+historic
+    if hot:
+        data=data.ljust(hot_at,b"\0")+hot
     audit(text)
     return data.ljust(align(len(data)),b"\0"),code_record
 

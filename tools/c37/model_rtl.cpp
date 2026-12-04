@@ -38,6 +38,8 @@ int main(int argc,char** argv) try {
     auto file=[&](const char *name){return load(path+"/"+name);};
     const auto npc=file("npc.bin"),vc=file("vc.bin"),params=file("board.bin"),input=file("input.bin");
     const bool probe=std::getenv("C37_L3_PROBE")!=nullptr;
+    const bool l0=std::getenv("C38_L0_PROBE")!=nullptr;
+    const bool profile=std::getenv("C38_PROFILE")!=nullptr;
     const char *fault_mode=std::getenv("C37_FAULT");
     const bool bad_b=fault_mode && std::string(fault_mode)=="B";
     const bool nan=fault_mode && std::string(fault_mode)=="NaN";
@@ -60,7 +62,7 @@ int main(int argc,char** argv) try {
     if(!weights.read(reinterpret_cast<char*>(storage.data()),weights_n) ||
        weights.get()!=std::char_traits<char>::eof()) throw std::runtime_error("wrong packed weights length");
     std::copy(constants.begin(),constants.end(),storage.begin()+const_off);
-    const unsigned first_layer=probe?3:0, stop_layer=probe?4:24;
+    const unsigned first_layer=probe?3:0, stop_layer=probe?4:(l0?1:24);
     std::copy(input.begin(),input.end(),storage.begin()+(probe?hidden2:hidden));
     if(nan) {
         storage[hidden+2]=0xc0;
@@ -116,7 +118,13 @@ int main(int argc,char** argv) try {
     uint32_t latest_value=~0u;
     int id=-1;
     std::array<uint32_t,16> recent{};
-    unsigned n_pc=0;
+    unsigned n_pc=0, vc_tag=0;
+    struct Profile {
+        uint64_t wall=0, tc=0, dma=0, idle=0, overlap=0;
+        std::array<uint64_t,7> push{}, cpu{}, idle_cpu{};
+        std::array<uint64_t,1025> vc{}, vc_jobs{};
+    };
+    std::array<Profile,25> phases{};
     constexpr uint64_t latency=80;
     for(uint64_t cycles=1;cycles<450000000;++cycles) {
         t.arready=1;t.awready=write.size()<32;t.wready=!write.empty();
@@ -154,6 +162,19 @@ int main(int argc,char** argv) try {
         all_idle+=!(tc || vc_busy || dma);
         simultaneous_compute+=tc && vc_busy;
         compute_dma+=(tc || vc_busy) && dma;
+        if(profile) {
+            auto &p=phases[hidden_ref.layer];
+            const auto cpu=t.bench_cpu_kind;
+            ++p.wall;p.tc+=tc;p.dma+=dma;
+            p.overlap+=(tc||vc_busy)&&dma;
+            ++p.cpu[cpu];
+            if(!(tc||vc_busy||dma)){++p.idle;++p.idle_cpu[cpu];}
+            // A VC acceptance happens with the current job idle. Attribute
+            // the following cycles, including its adapter, to the new entry.
+            if(vc_busy) ++p.vc[vc_tag];
+            if(t.bench_vc_issue){vc_tag=t.bench_vc_tag;++p.vc_jobs[vc_tag];}
+            if(t.bench_push) ++p.push[t.bench_queue];
+        }
         if(t.bench_push) {
             ++pushes;
             if(t.bench_queue>=5) throw std::runtime_error("unexpected SC/NET");
@@ -167,10 +188,10 @@ int main(int argc,char** argv) try {
         if(t.irq) {
             if(t.epoch!=epoch || t.active || !last_b || last_b>=cycles || !response.empty() || !write.empty()
                || t.bench_sc_cycles || hidden_ref.layer!=stop_layer || ((bad_b||nan)&&!t.fault)
-               || (!probe && (packed(storage.data()+result)!=token || latest_value!=token))
-               || mb!=acks || mb!=jobs+(probe?0:5))
+               || (!probe && !l0 && (packed(storage.data()+result)!=token || latest_value!=token))
+               || mb!=acks || mb!=jobs+((probe||l0)?0:5))
                 throw std::runtime_error("incorrect token, premature IRQ, or incomplete execution");
-            uint64_t checked=(stop_layer-first_layer)*width+(probe?0:4);
+            uint64_t checked=(stop_layer-first_layer)*width+((probe||l0)?0:4);
             for(unsigned i=first_layer;i<stop_layer;++i) {
                 const uint32_t meta=read32(table,64+i*16), info=read32(table,72+i*16);
                 const unsigned slot=info>>16;
@@ -187,13 +208,35 @@ int main(int argc,char** argv) try {
             }
             if(probe && !std::equal(prior.begin(),prior.end(),storage.begin()+kv))
                 throw std::runtime_error("native KV8 history changed");
-            std::cout<<"{\"event\":\""<<(probe?"history_probe":"commit")<<"\",\"starts\":1,\"token\":"<<token<<",\"cycles\":"<<cycles
+            if(profile) for(unsigned i=0;i<phases.size();++i) {
+                const auto &p=phases[i];
+                if(!p.wall) continue;
+                std::cout<<"{\"event\":\"profile\",\"stage\":"<<i
+                    <<",\"wall\":"<<p.wall<<",\"tc\":"<<p.tc<<",\"dma\":"<<p.dma
+                    <<",\"idle\":"<<p.idle<<",\"compute_dma\":"<<p.overlap;
+                auto array=[](const auto &v) {
+                    std::cout<<'[';
+                    for(unsigned j=0;j<v.size();++j) std::cout<<(j?",":"")<<v[j];
+                    std::cout<<']';
+                };
+                std::cout<<",\"push\":"; array(p.push);
+                std::cout<<",\"npc_port\":"; array(p.cpu);
+                std::cout<<",\"idle_npc\":"; array(p.idle_cpu);
+                std::cout<<",\"vc\":[";
+                bool sep=false;
+                for(unsigned k=0;k<p.vc.size();++k) if(p.vc[k]||p.vc_jobs[k]) {
+                    std::cout<<(sep?",":"")<<'['<<k<<','<<p.vc[k]<<','<<p.vc_jobs[k]<<']';
+                    sep=true;
+                }
+                std::cout<<"]}\n";
+            }
+            std::cout<<"{\"event\":\""<<(probe?"history_probe":l0?"l0_probe":"commit")<<"\",\"starts\":1,\"token\":"<<token<<",\"cycles\":"<<cycles
                      <<",\"tc_busy\":"<<busy<<",\"vc_busy\":"<<vec<<",\"tma_busy\":"<<tma
                      <<",\"sc_cycles\":0,\"last_b\":"<<last_b<<",\"tc_jobs\":"<<jobs
                      <<",\"mailbox\": "<<mb<<",\"ddr_read_bytes\":"<<rd<<",\"ddr_write_bytes\":"<<wr
                      <<",\"all_engines_idle\":"<<all_idle<<",\"tc_vc_overlap\":"<<simultaneous_compute
                      <<",\"compute_dma_overlap\":"<<compute_dma<<",\"vq_pushes\":"<<pushes
-                     <<",\"result_bytes_checked\":"<<(probe?0:4)
+                     <<",\"result_bytes_checked\":"<<((probe||l0)?0:4)
                      <<",\"verified_bytes\":"<<checked<<",\"ddr_diff_bytes\":0}\n";
             return 0;
         }

@@ -90,6 +90,10 @@ next:
     lw x10,132(x1)
     jal x0,next
 decode_kind:
+#ifdef C38_TURBO
+    addi x6,x0,139
+    beq x10,x6,hot_run
+#endif
 #ifdef C37_CONTEXT
     addi x6,x0,138
     beq x10,x6,position_repeat
@@ -190,7 +194,7 @@ layer_done:
     jal x0,attention_template
 advance_layer:
 #endif
-#ifdef C37_L3_PROBE
+#if defined(C37_L3_PROBE) || defined(C38_L0_PROBE)
     jal x0,done
 #endif
     addi x10,x0,24
@@ -457,3 +461,7 @@ r_finish:
     lw x6,32(x2)
     add x10,x10,x6
     jalr x0,0(x9)
+
+#ifdef C38_TURBO
+#include "../c38/hot.inc"
+#endif

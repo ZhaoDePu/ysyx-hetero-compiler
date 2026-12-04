@@ -29,7 +29,9 @@ module stage_tb (
   output wire bench_mailbox_ack,output wire [31:0] bench_ack_word,
   output wire bench_vc_busy,bench_tma_busy,bench_npc_live,
   output wire bench_debug, output reg [11:0] bench_fault_flags,
-  output wire [8:0] bench_vc_pc
+  output wire [8:0] bench_vc_pc,
+  output wire bench_vc_issue, output wire [10:0] bench_vc_tag,
+  output wire [2:0] bench_cpu_kind
 );
   valence_s28_gen2_tile_top dut (
 `ifdef PROJECTION_FPGA
@@ -68,6 +70,16 @@ module stage_tb (
   assign bench_tma_busy=|dut.front.tma.active;
   assign bench_npc_live=dut.front.ctrl.active && !dut.front.ctrl.halted;
   assign bench_vc_pc=dut.vc.legacy.vc.pc;
+  assign bench_vc_issue=dut.vc.take;
+  assign bench_vc_tag=dut.vc.descriptor[66] ? 11'd1024 :
+       {1'b0,dut.vc.descriptor[67],dut.vc.descriptor[8:0]};
+  wire c38_dv=dut.front.ctrl.dv, c38_dw=dut.front.ctrl.dw;
+  wire [31:0] c38_da=dut.front.ctrl.da;
+  assign bench_cpu_kind=!bench_npc_live ? 3'd6 :
+       !c38_dv ? 3'd0 : c38_da<32'h4000 ? 3'd1 :
+       c38_da==32'h10000084 && !c38_dw ? 3'd2 :
+       c38_da>=32'h10000088 ? 3'd3 :
+       c38_da==32'h10000064 ? 3'd4 : 3'd5;
   always @(posedge clk) begin
     if (rst || host_start) bench_fault_flags <= 0;
     else bench_fault_flags <= bench_fault_flags | {2'd0,dut.vc.legacy.vc_fault,
