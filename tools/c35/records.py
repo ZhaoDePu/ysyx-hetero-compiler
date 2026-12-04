@@ -9,6 +9,7 @@ APERTURE = 0x18000000
 
 
 class ReplayGraph(LayerGraph):
+    aperture = APERTURE
     def __init__(self, raw, result=RESULT):
         super().__init__(raw)
         self.runs = {}
@@ -24,7 +25,7 @@ class ReplayGraph(LayerGraph):
         return start
 
     def output(self, data):
-        if len(data) % 64 or self.result+len(self.gold)+len(data) > APERTURE:
+        if len(data) % 64 or self.result+len(self.gold)+len(data) > self.aperture:
             raise ValueError("DDR output outside the reserved aperture")
         start = self.result+len(self.gold)
         self.gold.extend(data)
@@ -33,11 +34,11 @@ class ReplayGraph(LayerGraph):
 
     def stepped(self, count, stride, first, second, queue, compute):
         """Emit two LDs followed by one VC update or mailbox-producing TC tile."""
-        if not 1 <= count <= 255 or not 0 < stride < APERTURE or stride % 64 or queue not in (3,4):
+        if not 1 <= count <= 255 or not 0 < stride < self.aperture or stride % 64 or queue not in (3,4):
             raise ValueError("invalid native repeat")
         for d in (first, second):
             seg = d & ((1 << 48)-1)
-            if not BASE <= seg < BASE+APERTURE-(count-1)*stride or (d>>48) & 0xffffffff:
+            if not BASE <= seg < BASE+self.aperture-(count-1)*stride or (d>>48) & 0xffffffff:
                 raise ValueError("native repeat may carry out of the DDR segment")
         if queue == 3 and ((compute >> 88) & 0x3fffff)+(count-1)*256+128 > 2<<20:
             raise ValueError("repeated TC output outside SRAM")

@@ -121,7 +121,7 @@ def _rect(g, q, ext, local, n, stride, pitch, planes=1, plane_stride=0, plane_pi
             or any(x >= 1 << 22 for x in (pitch, plane_pitch))
             or any(x >= 1 << 24 for x in (stride, plane_stride))
             or local + extent + (planes-1)*plane_pitch > 2 << 20
-            or ext + span + (n-1)*stride + (planes-1)*plane_stride > APERTURE):
+            or ext + span + (n-1)*stride + (planes-1)*plane_stride > getattr(g,'aperture',APERTURE)):
         raise ValueError("invalid broadcast DMA geometry")
     desc = tma(DDR + ext, 0, local, span//LINE)
     desc |= (n-1)<<114 | (planes-1)<<126 | stride<<138 | plane_stride<<162

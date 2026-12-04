@@ -72,7 +72,10 @@ class DeltaLayer(AttentionLayer):
             n=12288
             loc=LIVE
             for i in range(3):
-                self.load(i%2,data(history[i,first:first+3072]),loc+i*16384)
+                if hasattr(self, "conv_source"):
+                    self.g.tma(i%2,self.conv_source+i*24576+first*4,loc+i*16384,n)
+                else:
+                    self.load(i%2,data(history[i,first:first+3072]),loc+i*16384)
             self.g.tma(1,projected+first*4,loc+3*16384,n)
             for i in range(4):
                 self.load(i%2,data(weights[i,first:first+3072]),loc+(4+i)*16384)
@@ -118,7 +121,7 @@ class DeltaLayer(AttentionLayer):
         return base
 
     def state_update(self, gains, values, normalized_k, normalized_q):
-        prior=self.g.external(data(self.x["state_before"]))
+        prior=self.state_source if hasattr(self, "state_source") else self.g.external(data(self.x["state_before"]))
         state=self.g.output(data(self.x["state_after"]))
         scores=self.x["dn"].reshape(-1)
         sparse=self.g.output(b"".join(data(scores[i:i+1]).ljust(64,b"\0") for i in range(len(scores))))

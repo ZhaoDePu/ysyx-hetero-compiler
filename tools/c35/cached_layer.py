@@ -20,24 +20,28 @@ HEAD = 1024
 
 
 class CachedLayer(AttentionLayer):
-    def __init__(self, table, weights, capture, library, native):
+    def __init__(self, table, weights, capture, library, native, *, layer=3):
         procedures = {
             "rope": assemble(macro(ROTA, "rope", True))[0],
             "kv": kv_program.program(),
             "metadata": micro.metadata(),
         } | history.microcode() | online.microcode()
-        super().__init__(table, weights, capture, library, procedures=procedures)
+        super().__init__(table, weights, capture, library, layer=layer, procedures=procedures)
         self.g = ReplayGraph(self.g.raw)
         self.past = native.read_bytes()[:-history.RECORD]
         self.ctx = len(self.past)//history.RECORD+1
         if (self.ctx != int(self.x["position"])+1 or
-                not np.array_equal(history.decode(self.past), self.x["prior_kv"].reshape(-1,4,256))):
+                (self.past and not np.array_equal(history.decode(self.past), self.x["prior_kv"].reshape(-1,4,256)))):
             raise ValueError("native history differs from recorded Wave2 position")
 
     def gqa(self, query, qgate, kv_views):
         g = self.g
-        source = g.external(self.past)
-        past = [history.unpack_head(g, self.pc, source, self.past, h) for h in range(4)]
+        if self.past:
+            if hasattr(self, "decoded_history"):
+                past = self.decoded_history
+            else:
+                source = self.history_source if hasattr(self,"history_source") else g.external(self.past)
+                past = [history.unpack_head(g, self.pc, source, self.past, h) for h in range(4)]
         reset = bytearray(5*HEAD)
         struct.pack_into("<I", reset, 3*HEAD, 0xff800000)
         reset_addr = g.external(reset)
@@ -51,9 +55,10 @@ class CachedLayer(AttentionLayer):
             g.tma(0, query+h*HEAD, KVA, HEAD)
             g.tma(1, qgate+2*h*HEAD+HEAD, KVA+4*HEAD, HEAD)
             g.sync(3)
-            first = transfer("chronological K",0,DDR+past[kvh],KVA+HEAD,HEAD).descriptor
-            second = transfer("chronological V",1,DDR+past[2+kvh],KVA+2*HEAD,HEAD).descriptor
-            g.stepped(self.ctx-1, HEAD, first, second, 4, update)
+            if self.past:
+                first = transfer("chronological K",0,DDR+past[kvh],KVA+HEAD,HEAD).descriptor
+                second = transfer("chronological V",1,DDR+past[2+kvh],KVA+2*HEAD,HEAD).descriptor
+                g.stepped(self.ctx-1, HEAD, first, second, 4, update)
             g.tma(0, kv_views[kvh], KVA+HEAD, HEAD)
             g.tma(1, kv_views[2+kvh], KVA+2*HEAD, HEAD)
             g.sync(3)
@@ -66,9 +71,10 @@ class CachedLayer(AttentionLayer):
             g.sync(4)
         return gated
 
-    def run_layer(self):
+    def run_layer(self, initial=None):
         x, g = self.x, self.g
-        initial = g.external(data(x["layer_input"]))
+        if initial is None:
+            initial = g.external(data(x["layer_input"]))
         theta = g.external(data(x["theta"]))
         n = x["normalized"]
         with self.model.open("rb") as weights:
