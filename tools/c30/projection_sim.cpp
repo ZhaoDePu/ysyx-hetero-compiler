@@ -1,0 +1,220 @@
+#include "Vprojection_tb.h"
+#include "verilated.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+constexpr uint64_t base = 0x800000000ull;
+constexpr uint64_t default_result_offset = 0x1000000;
+constexpr uint64_t ddr_size = 0x1010000;
+constexpr unsigned line = 64;
+
+using Bytes = std::vector<uint8_t>;
+Bytes load(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot open " + path);
+    return Bytes(std::istreambuf_iterator<char>(in), {});
+}
+void save(const std::string& path, const Bytes& b) {
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(b.data()), b.size());
+    if (!out) throw std::runtime_error("cannot write " + path);
+}
+uint32_t packed(const uint8_t* p) {
+    return uint32_t(p[0]) | uint32_t(p[1])<<8 | uint32_t(p[2])<<16 | uint32_t(p[3])<<24;
+}
+struct Burst {
+    uint64_t offset=0, ready=0;
+    unsigned n=0;
+};
+unsigned checked_span(uint64_t addr, unsigned n) {
+    if (addr < base || addr-base + line*n > ddr_size || addr%line
+           || (addr%4096)+line*n>4096 || n<1 || n>16)
+        throw std::runtime_error("invalid DDR burst");
+    return unsigned(addr-base);
+}
+void tick(Vprojection_tb& t) {
+    t.clk=1;t.eval();
+    t.clk=0;t.eval();
+}
+}
+
+int main(int argc,char** argv) try {
+    if (argc != 6 && argc != 13 && argc != 14)
+        throw std::runtime_error("case out latency serialize tcm=fw|put [LD0 LD1 ST TC VC SC NET [output_offset]]");
+    Verilated::commandArgs(argc,argv);
+    const std::string dir=argv[1], out=argv[2];
+    const unsigned latency = std::stoul(argv[3]);
+    const bool serial=std::stoul(argv[4])!=0, fw=std::string(argv[5])=="fw";
+    const auto code=load(dir+"/npc.bin"), before=load(dir+"/ddr_init.bin"), golden=load(dir+"/ddr_expected.bin");
+    const auto mailbox=load(dir+"/mailbox_expected.bin"), vc=load(dir+"/vc.bin");
+    const uint64_t result_offset=argc==14 ? std::stoull(argv[13],nullptr,0) : default_result_offset;
+    if (golden.empty() || golden.size()%128 || mailbox.size()!=golden.size()/32
+        || code.empty() || code.size()%64 || code.size()>16384 || before.size()>result_offset
+        || result_offset%64 || result_offset>ddr_size || golden.size()>ddr_size-result_offset
+        || vc.empty() || vc.size()>2048 || vc.size()%4)
+        throw std::runtime_error("invalid case geometry");
+    const unsigned tc_count=golden.size()/128;
+    std::array<unsigned,7> expected_pushes{1+(tc_count+1)/2,tc_count/2,1,tc_count,0,0,0};
+    if (argc>=13)
+        for (unsigned i=0;i<expected_pushes.size();++i)
+            expected_pushes[i]=std::stoul(argv[6+i],nullptr,0);
+    if (expected_pushes[3]!=tc_count)
+        throw std::runtime_error("TC job count must equal number of golden windows");
+    Bytes memory(ddr_size,0);
+    std::copy(before.begin(),before.end(),memory.begin());
+    Vprojection_tb t;
+    t.clk=0;t.rst=1;t.host_serialize=serial;t.host_start=0;
+    t.arready=0;t.awready=0;t.wready=0;t.rvalid=0;t.bvalid=0;
+    t.rid=0;t.rlast=0;t.rx_valid=0;t.fw_tcm_we=0;t.vc_cfg_we=0;
+    for(int i=0;i<4;++i)tick(t);
+    t.rst=0;
+    for(int i=0;i<4;++i)tick(t);
+    if (fw) {
+        for(unsigned i=0;i<code.size()/4;++i) {
+            t.fw_tcm_we=1;t.fw_tcm_addr=i;t.fw_tcm_data=packed(code.data()+4*i);tick(t);
+        }
+        t.fw_tcm_we=0;
+    } else {
+        for (unsigned at=0;at<code.size();at+=line) {
+            t.rx_valid=1;t.rx_addr=at;
+            for (unsigned j=0;j<line/4;++j) t.rx_data[j]=packed(code.data()+at+4*j);
+            t.eval();
+            unsigned delay=0;
+            while(!t.rx_ready) {
+                if (++delay>100 || t.rx_error) throw std::runtime_error("TCM PUT stall/fault");
+                tick(t);
+            }
+            tick(t);
+        }
+        t.rx_valid=0;
+    }
+    if (vc.size()>4 || packed(vc.data())!=0) {
+        for (unsigned i=0;i<vc.size()/4;++i) {
+            t.vc_cfg_we=1;t.vc_cfg_addr=i;t.vc_cfg_data=packed(vc.data()+4*i);
+            t.eval();
+            unsigned delay=0;
+            while(!t.vc_cfg_ready) {
+                if (++delay>100) throw std::runtime_error("VC ucode loading stall");
+                tick(t);
+            }
+            tick(t);
+        }
+        t.vc_cfg_we=0;
+    }
+    for(int i=0;i<8;++i)tick(t);
+    t.host_start=1;
+    tick(t);
+    t.host_start=0;
+    std::array<Burst,32> rq{};
+    std::deque<Burst> wq;
+    std::deque<uint64_t> bq;
+    std::array<unsigned,7> queues{};
+    uint64_t rd=0,wr=0,nb=0,ar=0,aw=0,busy=0,panel=0,tcd=0,acks=0,accepted=0;
+    uint64_t last_b=0;
+    int read_in_progress=-1;
+    for (uint64_t cycles=1; cycles<6000000; ++cycles) {
+        t.arready=1;
+        t.awready=wq.size()<32;
+        t.wready=!wq.empty();
+        t.bvalid=!bq.empty() && bq.front()<=cycles;
+        if (read_in_progress<0) {
+            // Select a ready ID and rotate priority across IDs; once chosen,
+            // hold every payload stable until the DUT consumes it.
+            for (unsigned step=0;step<32;++step) {
+                unsigned id=(cycles+17*step)%32;
+                if (rq[id].n && rq[id].ready<=cycles) {read_in_progress=id;break;}
+            }
+        }
+        t.rvalid=read_in_progress>=0;
+        if(t.rvalid) {
+            const auto& b=rq[read_in_progress];
+            t.rid=read_in_progress;t.rlast=b.n==1;
+            for(unsigned j=0;j<line/4;j++)t.rdata[j]=packed(memory.data()+b.offset+4*j);
+        }
+        t.eval();
+        if(t.fault || t.timeout_irq)
+            throw std::runtime_error("controller fault at "+std::to_string(cycles));
+        if(t.bench_push) {
+            if(t.bench_queue>=7)throw std::runtime_error("illegal VQ queue");
+            ++queues[t.bench_queue];
+        }
+        busy+=t.bench_tc_busy;panel+=t.bench_tc_panel;tcd+=t.bench_tc_done;
+        if(t.bench_tc_result){
+            if (accepted>=tc_count || t.bench_result_epoch!=t.epoch ||
+                t.bench_result_word!=packed(mailbox.data()+4*accepted))
+                throw std::runtime_error("mailbox value/epoch mismatch at "+std::to_string(accepted));
+            ++accepted;
+        }
+        if(t.bench_mailbox_ack && ++acks!=t.bench_ack_word)throw std::runtime_error("mailbox ACK order mismatch");
+        if(t.irq) {
+            if(!last_b || !bq.empty() || !wq.empty() || t.active || cycles<=last_b)
+                throw std::runtime_error("IRQ is not after the final B");
+            if (tcd!=tc_count || acks!=tc_count || accepted!=tc_count ||
+                queues!=expected_pushes || wr!=golden.size())
+                throw std::runtime_error("retirement/output cardinality mismatch");
+            auto found=Bytes(memory.begin()+result_offset,memory.begin()+result_offset+golden.size());
+            save(out,found);
+            unsigned different=0;
+            for (unsigned i=0;i<golden.size();++i) different += found[i]!=golden[i];
+            if (different) throw std::runtime_error("DDR bytes differ: "+std::to_string(different));
+            std::cout << "{\"status\":\"PASS\",\"cycles\":" << cycles
+                << ",\"tc_busy_cycles\":" << busy << ",\"tc_issue_cycles\":" << panel
+                << ",\"tc_jobs\":" << tcd << ",\"mailbox_acks\":" << acks
+                << ",\"ar_bursts\":" << ar << ",\"aw_bursts\":" << aw << ",\"b_responses\":" << nb
+                << ",\"ddr_read_bytes\":" << rd << ",\"ddr_write_bytes\":" << wr
+                << ",\"last_b_cycle\":" << last_b << ",\"golden_bytes\":" << golden.size()
+                << ",\"ddr_diff_bytes\":" << different << ",\"starts\":1,\"pushes\":"
+                << std::accumulate(queues.begin(),queues.end(),0u)
+                << ",\"serialized\":" << (serial?"true":"false")
+                << ",\"read_rtt_cycles\":" << latency
+                << ",\"tc_busy_fraction\":" << double(busy)/double(cycles)
+                << ",\"tc_issue_fraction\":" << double(panel)/double(cycles) << "}\n";
+            return 0;
+        }
+        const bool read=t.rvalid && t.rready, addr=t.arvalid && t.arready;
+        const bool wa=t.awvalid && t.awready, write=t.wvalid && t.wready, ret=t.bvalid && t.bready;
+        const auto new_araddr=t.araddr,new_awaddr=t.awaddr;
+        const auto rid=t.arid;
+        const unsigned new_alen=unsigned(t.arlen)+1,new_wlen=unsigned(t.awlen)+1;
+        const bool last=t.wlast;
+        const auto strobes=t.wstrb;
+        std::array<uint32_t,16> payload{};
+        if(write)for(unsigned i=0;i<16;i++)payload[i]=t.wdata[i];
+        tick(t);
+        if(read) {
+            auto& b=rq[read_in_progress];b.offset+=line;--b.n;rd+=line;read_in_progress=-1;
+        }
+        if(addr) {
+            if(rq[rid].n) throw std::runtime_error("duplicate in-flight ARID");
+            rq[rid]={checked_span(new_araddr,new_alen),cycles+latency,new_alen};++ar;
+        }
+        if(ret){++nb;last_b=cycles;bq.pop_front();}
+        if(write) {
+            auto& b=wq.front();
+            if(last!=(b.n==1)) throw std::runtime_error("WLAST mismatch");
+            if (b.offset<result_offset || b.offset+line>result_offset+golden.size() || strobes!=UINT64_MAX)
+                throw std::runtime_error("unexpected write footprint/strobes");
+            for(unsigned j=0;j<line;++j)memory[b.offset+j]=uint8_t(payload[j/4]>>(8*(j%4)));
+            wr+=line;b.offset+=line;
+            if(--b.n==0){wq.pop_front();bq.push_back(cycles+latency);}
+        }
+        if(wa){wq.push_back({checked_span(new_awaddr,new_wlen),0,new_wlen});++aw;}
+    }
+    throw std::runtime_error("watchdog limit without IRQ");
+} catch(const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+}

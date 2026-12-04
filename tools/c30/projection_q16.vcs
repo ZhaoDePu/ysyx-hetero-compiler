@@ -1,0 +1,13 @@
+# Exact signed Q16.16 to FP32 for raw values -2^22..2^22-1.
+# Bitcast the biased integer around 1.5*2^23, where FP32 ULP is one.
+@Q16_TO_FP32_BOUNDED
+CONST s0 0x4b40
+CONST s1 0x3780
+LOOP work
+LOAD v0 0
+EXEC v1 v0 s0 v0 3 0 0
+EXEC v2 v1 s0 v0 11 0 0
+EXEC v3 v2 s1 v0 1 0 0
+STORE v3 0
+AGAIN
+END
