@@ -8,7 +8,7 @@ import subprocess
 
 from tools.c28.board_ladder import load_case as load_c28
 
-CLOCKS = ("145", "150", "166.665", "200")
+CLOCKS = ("145", "149.976", "150", "166.665", "200")
 STEPS = (
     ("mmio-irq", "ABI、START、IRQ、epoch", "step1-mmio-start-irq"),
     ("tma", "64 KiB DDR↔SRAM、最后 B 后 IRQ", "step2-64k-roundtrip"),

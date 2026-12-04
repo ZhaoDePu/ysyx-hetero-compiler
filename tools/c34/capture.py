@@ -10,10 +10,11 @@ from tools.c32.eval import SEEDS
 
 
 class LayerCapture(CapturedWave2):
-    def __init__(self, weights, lib):
+    def __init__(self, weights, lib, *, capture_layers=(0,3)):
         super().__init__(weights, lib)
         self.trace = None
         self.current_layer = -1
+        self.capture_layers = capture_layers
 
     def layer(self, s, x, state, kind, capture=None):
         self.trace = capture
@@ -59,7 +60,7 @@ class LayerCapture(CapturedWave2):
     def step(self, token, state, *, capture=None):
         x = self.w.embed(token)
         for i, kind in enumerate(self.c["layer_types"]):
-            target = capture.setdefault(i,{}) if capture is not None and i in (0,3) else None
+            target = capture.setdefault(i,{}) if capture is not None and i in self.capture_layers else None
             if target is not None:
                 path = f"model.language_model.layers.{i}.input_layernorm.weight"
                 target["input_gamma"] = np.ascontiguousarray(self.w.auxiliary(path)+1, "<f4")

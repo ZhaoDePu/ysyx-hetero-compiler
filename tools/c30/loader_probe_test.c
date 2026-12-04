@@ -37,6 +37,9 @@ int main(void)
     assert(!c30_clock_hz("145",&hz) && hz==145000000u);
     assert(!c30_measure(hz,145000,1,145000,0,&m));
     assert(m.milliseconds==1. && m.tokens_per_second==1000.);
+    assert(!c30_clock_hz("149.976",&hz) && hz==149976000u);
+    assert(!c30_measure(hz,149976,1,0,0,&m));
+    assert(m.milliseconds==1. && m.tokens_per_second==1000.);
     assert(!c30_clock_hz("150",&hz) && hz==150000000u);
     assert(!c30_clock_hz("166.665",&hz) && hz==166665000u);
     assert(!c30_measure(hz,166665,1,1666650,333330,&m));

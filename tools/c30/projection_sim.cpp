@@ -28,7 +28,7 @@ extern "C" void npc_trace_exception(int cause) { npc_last_exception = cause; }
 namespace {
 constexpr uint64_t base = 0x800000000ull;
 constexpr uint64_t default_result_offset = 0x1000000;
-constexpr uint64_t ddr_size = 0x4000000;
+constexpr uint64_t ddr_size = 0x18000000;
 constexpr unsigned line = 64;
 
 using Bytes = std::vector<uint8_t>;
@@ -93,7 +93,7 @@ int main(int argc,char** argv) try {
             expected_pushes[i]=std::stoul(argv[6+i],nullptr,0);
     if (expected_pushes[3]!=tc_count)
         throw std::runtime_error("TC job count must equal number of golden windows");
-    Bytes memory(ddr_size,0);
+    Bytes memory(result_offset+golden.size(),0);
     std::copy(before.begin(),before.end(),memory.begin());
     Vprojection_tb t;
     t.clk=0;t.rst=1;t.host_serialize=serial;t.host_start=0;
@@ -150,7 +150,8 @@ int main(int argc,char** argv) try {
     uint64_t last_b=0, vc_busy=0, tma_busy=0, vc_tma_overlap=0, tc_tma_overlap=0, npc_active=0, vc_tc_overlap=0;
     int read_in_progress=-1;
     bool failing_b_accepted=false, mailbox_mismatch=false;
-    for (uint64_t cycles=1; cycles<20000000; ++cycles) {
+    const uint64_t budget = std::getenv("VALENCE_TEST_FULL_HEAD") ? 80000000 : 20000000;
+    for (uint64_t cycles=1; cycles<budget; ++cycles) {
         t.arready=1;
         t.awready=wq.size()<32;
         t.wready=!wq.empty();
@@ -261,6 +262,7 @@ int main(int argc,char** argv) try {
             auto& b=rq[read_in_progress];b.offset+=line;--b.n;rd+=line;read_in_progress=-1;
         }
         if(addr) {
+            if (checked_span(new_araddr,new_alen)+line*new_alen>memory.size()) throw std::runtime_error("AXI read outside staged aperture");
             if(rq[rid].n) throw std::runtime_error("duplicate in-flight ARID");
             rq[rid]={checked_span(new_araddr,new_alen),cycles+latency,new_alen};++ar;
         }
@@ -274,7 +276,13 @@ int main(int argc,char** argv) try {
             wr+=line;b.offset+=line;
             if(--b.n==0){wq.pop_front();bq.push_back(cycles+latency);}
         }
-        if(wa){wq.push_back({checked_span(new_awaddr,new_wlen),0,new_wlen});++aw;}
+        if(wa) {
+            const auto start=checked_span(new_awaddr,new_wlen);
+            if (start+line*new_wlen>memory.size())
+                throw std::runtime_error("AXI write outside staged aperture");
+            wq.push_back({start,0,new_wlen});
+            ++aw;
+        }
     }
     throw std::runtime_error("watchdog limit without IRQ");
 } catch(const std::exception& e) {

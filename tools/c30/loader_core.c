@@ -27,6 +27,7 @@ int c30_window_limit(uint64_t base,uint64_t bytes,uint64_t *inclusive_limit)
 int c30_clock_hz(const char *clock,uint32_t *hz)
 {
     if (!strcmp(clock,"145")) *hz=145000000u;
+    else if (!strcmp(clock,"149.976")) *hz=149976000u;
     else if (!strcmp(clock,"150")) *hz=150000000u;
     else if (!strcmp(clock,"166.665")) *hz=166665000u;
     else if (!strcmp(clock,"200")) *hz=200000000u;
@@ -37,7 +38,7 @@ int c30_clock_hz(const char *clock,uint32_t *hz)
 int c30_measure(uint32_t hz,uint64_t cycles,uint64_t tokens,uint64_t read_bytes,
                 uint64_t write_bytes,struct c30_metrics *out)
 {
-    if (!cycles || (hz!=145000000u && hz!=150000000u && hz!=166665000u && hz!=200000000u)) return -1;
+    if (!cycles || (hz!=145000000u && hz!=149976000u && hz!=150000000u && hz!=166665000u && hz!=200000000u)) return -1;
     out->milliseconds=(double)cycles*1000./hz;
     const double per_cycle=(double)hz/(double)cycles;
     out->tokens_per_second=(double)tokens*per_cycle;

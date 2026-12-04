@@ -48,15 +48,15 @@ def code():
     return runs+tail,len(runs)//4
 
 
-def setup(g, size):
+def setup(g, size, base=LOCAL):
     minus = struct.pack("<I",0xffffffff).ljust(64,b"\0")
     left=struct.pack("<16I",0,*([1]*15))
     right=struct.pack("<16I",1,0,*([1]*14))
     for i, data in enumerate((minus,left,right),5):
-        g.tma(1,g.external(data),LOCAL+i*size,64)
+        g.tma(1,g.external(data),base+i*size,64)
 
 
-def winner(g, logits, begin, size):
+def winner(g, logits, begin, size, base=LOCAL):
     at = int(np.argmax(logits))
     score = logits[at].tobytes()
     ident = struct.pack("<I",begin+at)
@@ -64,7 +64,7 @@ def winner(g, logits, begin, size):
     vals=g.output(score.ljust(64,b"\0"))
     tags=g.output(struct.pack("<I",TAG-begin-at).ljust(64,b"\0"))
     for i, addr in enumerate((row,vals,tags),2):
-        g.tma(2,addr,LOCAL+i*size,64)
+        g.tma(2,addr,base+i*size,64)
     g.sync(4)
     return {"index": begin+at,"pair_ddr":row,"score":vals,"tag":tags}
 

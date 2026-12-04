@@ -22,7 +22,8 @@ CONV = ROOT/"tools/c26/q35_vc.vcs"
 
 
 class DeltaLayer(AttentionLayer):
-    def __init__(self, table, weights, captured, native, wave):
+    aperture = 0x4000000
+    def __init__(self, table, weights, captured, native, wave, *, layer=0):
         delta = dict(
             conv=assemble(macro(CONV,"q35_conv_silu",True))[0],
             gates=assemble(macro(CONV,"q35_alpha_beta"))[0],
@@ -32,7 +33,7 @@ class DeltaLayer(AttentionLayer):
             gather=delta_micro.gather(),
             gate_norm=delta_micro.l2_or_gated(True),
         )
-        super().__init__(table, weights, captured, native, layer=0, procedures=delta)
+        super().__init__(table, weights, captured, native, layer=layer, procedures=delta)
         self.fx = ct.CDLL(str(wave))
 
     def gather_read(self, queue, ext, loc, span, rows, external_stride, local_stride,
@@ -44,7 +45,7 @@ class DeltaLayer(AttentionLayer):
                 or not 0 < span <= 65536 or rows>1 and local_stride<span
                 or planes>1 and local_plane < (rows-1)*local_stride+span
                 or loc < 16384 or loc+(planes-1)*local_plane+(rows-1)*local_stride+span > 0x200000
-                or ext+(planes-1)*external_plane+(rows-1)*external_stride+span > 0x4000000
+                or ext+(planes-1)*external_plane+(rows-1)*external_stride+span > self.aperture
                 or external_stride >= 1<<24 or external_plane >= 1<<24
                 or local_stride >= 1<<22 or local_plane >= 1<<22 or queue not in (0,1)):
             raise ValueError("invalid read-only broadcast rectangle")
@@ -163,9 +164,10 @@ class DeltaLayer(AttentionLayer):
         self.g.sync(16)
         return self.g.quant(fp(self.x["o_input"]),LIVE+size,self.pc["quant"])
 
-    def build(self, obj, out):
+    def run_layer(self, initial=None):
         x=self.x
-        initial=self.g.external(data(x["layer_input"]))
+        if initial is None:
+            initial=self.g.external(data(x["layer_input"]))
         n=x["normalized"]
         with self.model.open("rb") as weights:
             act=self.norm_quant(initial,x["input_gamma"],n)
@@ -182,6 +184,10 @@ class DeltaLayer(AttentionLayer):
             o=self.projection(weights,4,"linear_attn.out_proj",x["o_input"],oa)
             resid=self.residual(initial,o,x["post_attention"])
             final=self.ffn(weights,resid)
+        return final,hs,ds
+
+    def build(self, obj, out):
+        final,hs,ds=self.run_layer()
         g=self.g
         fixture(out,g.image(obj),self.code,bytes(g.init),bytes(g.gold),g.counts,
                 output_offset=RESULT,mailbox=bytes(g.mail),scope="complete Layer 0, real second-token DeltaNet",

@@ -25,7 +25,7 @@ module projection_tb (
   output wire [8:0] bench_vc_pc
 );
   localparam [47:0] BASE=48'h000800000000;
-  localparam [47:0] LIMIT=BASE+48'h04000000-48'd1;
+  localparam [47:0] LIMIT=BASE+48'h18000000-48'd1;
   valence_s28_gen2_tile_top dut (
 `ifdef PROJECTION_FPGA
     .fw_tcm_we(fw_tcm_we),.fw_tcm_addr(fw_tcm_addr),.fw_tcm_data(fw_tcm_data),.fw_tcm_strb(4'hf),
