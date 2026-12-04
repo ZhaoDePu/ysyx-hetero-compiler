@@ -30,8 +30,7 @@ python3 ./detokenize.py ./tokenizer.json ./c36-board.jsonl
 ## 离线自检和模型归档
 
 ```sh
-./bin/valence_gen2_e2e.x86-64 --check-window \
-  --ddr-base 0x40000000 --ddr-size 0x20000000
+sh ./selftest.sh /path/to/0.8B-f1-gen21.bin
 ```
 
 0.8B 权重是 436,871,168 B。远端文件位于
