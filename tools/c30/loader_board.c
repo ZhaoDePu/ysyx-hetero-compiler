@@ -53,7 +53,7 @@ static uint32_t word(const char *s)
 static uint32_t clock_hz(const char *s)
 {
     uint32_t hz;
-    if (c30_clock_hz(s,&hz)) fail("clock must be 150, 166.665 or 200 MHz");
+    if (c30_clock_hz(s,&hz)) fail("clock must be 145, 150, 166.665 or 200 MHz");
     return hz;
 }
 

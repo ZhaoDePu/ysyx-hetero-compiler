@@ -34,6 +34,9 @@ int main(void)
     assert(c30_window_limit(C30_DDR_BASE-64,64,&last));
     assert(c30_window_limit(C30_DDR_BASE,UINT64_MAX,&last));
 
+    assert(!c30_clock_hz("145",&hz) && hz==145000000u);
+    assert(!c30_measure(hz,145000,1,145000,0,&m));
+    assert(m.milliseconds==1. && m.tokens_per_second==1000.);
     assert(!c30_clock_hz("150",&hz) && hz==150000000u);
     assert(!c30_clock_hz("166.665",&hz) && hz==166665000u);
     assert(!c30_measure(hz,166665,1,1666650,333330,&m));

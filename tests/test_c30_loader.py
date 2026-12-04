@@ -46,7 +46,7 @@ class LoaderTests(unittest.TestCase):
                 loader_ladder.check_result(case, meta, b"x" + good[1:])
 
     def test_clock_and_rung_ladder(self):
-        self.assertEqual(loader_ladder.CLOCKS, ("150", "166.665", "200"))
+        self.assertEqual(loader_ladder.CLOCKS, ("145", "150", "166.665", "200"))
         for i in range(1, 7):
             self.assertEqual(loader_ladder.rung({"c30_step": i}, "arbitrary"), i)
         self.assertEqual(loader_ladder.rung({}, "vc-rms"), 4)
