@@ -2,6 +2,8 @@
 module projection_tb (
   input wire clk,rst,host_start,host_serialize,
   output wire irq,active,fault,timeout_irq, output wire [31:0] epoch,
+  input wire sc_prog_we,input wire [8:0] sc_prog_addr,input wire [31:0] sc_prog_data,
+  input wire sc_bench_enable,output wire [31:0] bench_sc_cycles,
   input wire fw_tcm_we, input wire [11:0] fw_tcm_addr,input wire [31:0] fw_tcm_data,
   input wire vc_cfg_we, input wire [8:0] vc_cfg_addr, input wire [31:0] vc_cfg_data,
   output wire vc_cfg_ready,
@@ -28,7 +30,7 @@ module projection_tb (
     .fw_tcm_we(fw_tcm_we),.fw_tcm_addr(fw_tcm_addr),.fw_tcm_data(fw_tcm_data),.fw_tcm_strb(4'hf),
 `endif
     .clk(clk),.rst(rst),.host_start(host_start),.host_serialize(host_serialize),.tile_id(4'd0),
-    .timeout_cycles(16'd65535),.host_irq(irq),.active(active),.fault(fault),.timeout_irq(timeout_irq),
+    .timeout_cycles(sc_bench_enable ? 16'd0 : 16'd65535),.host_irq(irq),.active(active),.fault(fault),.timeout_irq(timeout_irq),
     .debug_word(6'd0),.debug_data(),.epoch(epoch),
     .mpu_base({336'd0,BASE}),.mpu_limit({336'd0,LIMIT}),.mpu_enable(8'd1),
     .ring_mask(32'd0),.page_stride(32'd0),.buffer_select(1'b0),.expert_req(),.expert_ack(3'd0),
@@ -42,7 +44,7 @@ module projection_tb (
     .arrive(1'b0),.barrier_valid(),.barrier_ready(1'b1),.barrier_epoch(),
     .release_valid(1'b0),.release_epoch(32'd0),.released(),
     .vc_cfg_we(vc_cfg_we),.vc_cfg_addr(vc_cfg_addr),.vc_cfg_data(vc_cfg_data),.vc_cfg_ready(vc_cfg_ready),
-    .sc_prog_we(1'b0),.sc_prog_waddr(9'd0),.sc_prog_wdata(32'd0),.sc_cycles(),.sc_fetches(),.sc_writes(),.sc_warps(),
+    .sc_prog_we(sc_prog_we),.sc_prog_waddr(sc_prog_addr),.sc_prog_wdata(sc_prog_data),.sc_cycles(bench_sc_cycles),.sc_fetches(),.sc_writes(),.sc_warps(),
     .net_issue(),.net_ready(1'b0),.net_descriptor(),.net_ticket(),.net_complete(1'b0),
     .net_complete_ticket(32'd0),.net_complete_epoch(32'd0));
   assign bench_push=dut.front.ctrl.push && dut.front.ctrl.push_ready;

@@ -73,6 +73,8 @@ def verify_digest(path, want):
 def read_case(case):
     meta = json.loads((case / "case.json").read_text(encoding="utf-8"))
     if "c30_step" not in meta:
+        if (case / "sc.bin").exists() or "sc_sha256" in meta:
+            raise ValueError("SC microcode requires an explicit P2C case")
         meta, src = load_c28(case)
         read = sum(x["size"] for j in meta["jobs"] for x in j["accesses"]
                    if x["space"] == "ddr" and not x["write"])
@@ -83,6 +85,13 @@ def read_case(case):
     out = verify_digest(case / "ddr_expected.bin", meta["ddr_expected_sha256"])
     npc = verify_digest(case / "npc.bin", meta["npc_sha256"])
     vc = verify_digest(case / "vc.bin", meta["vc_sha256"])
+    sc = case / "sc.bin"
+    if "sc_sha256" in meta:
+        sc_bytes = verify_digest(sc, meta["sc_sha256"])
+        if not 0 < len(sc_bytes) <= 2048 or len(sc_bytes)&3:
+            raise ValueError("invalid SC microcode extent")
+    elif sc.exists():
+        raise ValueError("undeclared SC microcode")
     size = meta["ddr_aperture_bytes"]
     off = meta["ddr_output_offset"]
     if ((len(npc) | len(vc)) & 3 or not 0 < len(npc) <= 16384 or not 0 < len(vc) <= 2048):
@@ -168,6 +177,9 @@ def main():
                     str(meta["ddr_aperture_bytes"]), str(initial), str(case / "npc.bin"),
                     str(case / "vc.bin"), str(bank) if bank else "-", str(dump),
                     str(int(a.serial)), str(read), str(write)]
+            if "sc_sha256" in meta:
+                args[1]="--case-sc"
+                args.append(str(case / "sc.bin"))
             result.update(json.loads(subprocess.check_output(args)))
             check_result(case, meta, dump.read_bytes())
             result["ddr_golden"] = True

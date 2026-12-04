@@ -61,6 +61,10 @@ int main(int argc,char** argv) try {
     const bool serial=std::stoul(argv[4])!=0, fw=std::string(argv[5])=="fw";
     const auto code=load(dir+"/npc.bin"), before=load(dir+"/ddr_init.bin"), golden=load(dir+"/ddr_expected.bin");
     const auto mailbox=load(dir+"/mailbox_expected.bin"), vc=load(dir+"/vc.bin");
+    const bool has_sc=std::ifstream(dir+"/sc.bin",std::ios::binary).good();
+    const auto sc=has_sc ? load(dir+"/sc.bin") : Bytes{};
+    if (has_sc && (sc.empty() || sc.size()>2048 || sc.size()%4))
+        throw std::runtime_error("invalid SC microcode size");
     const uint64_t result_offset=argc==14 ? std::stoull(argv[13],nullptr,0) : default_result_offset;
     if (golden.empty() || golden.size()%line || mailbox.size()%4
         || (argc==6 && (golden.size()%128 || mailbox.size()!=golden.size()/32))
@@ -80,7 +84,7 @@ int main(int argc,char** argv) try {
     Vprojection_tb t;
     t.clk=0;t.rst=1;t.host_serialize=serial;t.host_start=0;
     t.arready=0;t.awready=0;t.wready=0;t.rvalid=0;t.bvalid=0;
-    t.rid=0;t.rlast=0;t.bresp=0;t.rx_valid=0;t.fw_tcm_we=0;t.vc_cfg_we=0;
+    t.rid=0;t.rlast=0;t.bresp=0;t.sc_prog_we=0;t.sc_bench_enable=has_sc;t.rx_valid=0;t.fw_tcm_we=0;t.vc_cfg_we=0;
     for(int i=0;i<4;++i)tick(t);
     t.rst=0;
     for(int i=0;i<4;++i)tick(t);
@@ -116,6 +120,10 @@ int main(int argc,char** argv) try {
         }
         t.vc_cfg_we=0;
     }
+    for(unsigned i=0;i<sc.size()/4;++i) {
+        t.sc_prog_we=1;t.sc_prog_addr=i;t.sc_prog_data=packed(sc.data()+4*i);tick(t);
+    }
+    t.sc_prog_we=0;
     for(int i=0;i<8;++i)tick(t);
     t.host_start=1;
     tick(t);
@@ -190,7 +198,7 @@ int main(int argc,char** argv) try {
             if (different) throw std::runtime_error("DDR bytes differ: "+std::to_string(different));
             std::cout << "{\"status\":\"PASS\",\"cycles\":" << cycles
                 << ",\"tc_busy_cycles\":" << busy << ",\"tc_issue_cycles\":" << panel
-                << ",\"vc_busy_cycles\":" << vc_busy << ",\"tma_busy_cycles\":" << tma_busy
+                << ",\"sc_cycles\":" << t.bench_sc_cycles << ",\"vc_busy_cycles\":" << vc_busy << ",\"tma_busy_cycles\":" << tma_busy
                 << ",\"vc_tma_overlap_cycles\":" << vc_tma_overlap << ",\"tc_tma_overlap_cycles\":" << tc_tma_overlap
                 << ",\"tc_jobs\":" << tcd << ",\"mailbox_acks\":" << acks
                 << ",\"ar_bursts\":" << ar << ",\"aw_bursts\":" << aw << ",\"b_responses\":" << nb

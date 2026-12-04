@@ -37,6 +37,7 @@ module c31_dn_tile_tb;
   projection_tb tile(
     .clk(clk),.rst(rst),.host_start(start),.host_serialize(1'b1),
     .irq(irq),.active(active),.fault(fault),.timeout_irq(watchdog),.epoch(),
+    .sc_prog_we(1'b0),.sc_prog_addr(9'd0),.sc_prog_data(32'd0),.sc_bench_enable(1'b0),.bench_sc_cycles(),
     .fw_tcm_we(1'b0),.fw_tcm_addr(12'd0),.fw_tcm_data(32'd0),
     .vc_cfg_we(cfg),.vc_cfg_addr(vc_addr),.vc_cfg_data(vc_data),.vc_cfg_ready(cfg_ready),
     .rx_valid(put),.rx_addr(put_addr),.rx_data(put_data),.rx_ready(rx_ready),.rx_error(rx_error),

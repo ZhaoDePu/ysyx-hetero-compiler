@@ -15,10 +15,10 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { MMIO_N=65536, NPC_N=16384, VC_N=2048, SRAM_N=2097152 };
+enum { MMIO_N=65536, NPC_N=16384, VC_N=2048, SC_N=2048, SRAM_N=2097152 };
 enum { ID=0, ABI=1, CAPS=2, STATUS=3, START=4, CONTROL=5, WATCHDOG=6,
        CYCLES_LO=8, CYCLES_HI=9, EPOCH=10, SRAM_ADDR=12, SRAM_PUT=13,
-       GEOM=16, SRAM_BUFFER=0x200/4, NPC=0x1000/4, VC=0x5000/4,
+       GEOM=16, SRAM_BUFFER=0x200/4, NPC=0x1000/4, VC=0x5000/4, SC=0x6000/4,
        PS_MARKER=0x45c, PS_PATCH=0x460/4 };
 #define PS_MAGIC UINT32_C(0x31535043)
 
@@ -246,9 +246,9 @@ static void load_firmware(volatile uint32_t *r,const uint8_t *npc,size_t n,
     barrier();
 }
 
-static void run_case(char **arg)
+static void run_case(char **arg,const char *sc_path)
 {
-    static uint8_t npc[NPC_N],vc[VC_N];
+    static uint8_t npc[NPC_N],vc[VC_N],sc[SC_N];
     uint32_t hz=clock_hz(arg[3]),serial=word(arg[14]);
     uint64_t bytes=number(arg[8]),last;
     uint64_t read=number(arg[15]),write=number(arg[16]);
@@ -256,6 +256,9 @@ static void run_case(char **arg)
         fail("invalid case aperture or serialize mode");
     const size_t n=load(arg[10],npc,sizeof(npc)),v=load(arg[11],vc,sizeof(vc));
     if (!n || !v || ((n|v)&3u)) fail("expected whole firmware words");
+    const size_t sn=sc_path ? load(sc_path,sc,sizeof(sc)) : 0;
+    if (sc_path && (!sn || (sn&3u) || profile(arg[2])!=C30_P2C))
+        fail("SC job requires whole-word microcode and explicit P2C profile");
     struct control c=control(arg[4],number(arg[5]),profile(arg[2]));
     struct device_map ddr=device(arg[6],number(arg[7]),(size_t)bytes,1,0);
     memset(ddr.addr,0,(size_t)bytes);
@@ -266,6 +269,7 @@ static void run_case(char **arg)
     mpu(c.r,bytes);
     sram_preload(c.r,arg[12]);
     load_firmware(c.r,npc,n,vc,v);
+    if (sn) { upload(c.r+SC,sc,sn); barrier(); }
     struct completed done=launch(c.r,c.r[EPOCH]);
     save(arg[13],ddr.addr,(size_t)bytes);
     c.r[START]=4;
@@ -398,13 +402,15 @@ int main(int argc,char **arg)
         putchar('{');
         print_rates(hz,n,tokens,read,write,1);
         puts("}");
-    } else if (argc==17 && !strcmp(arg[1],"--case")) run_case(arg);
+    } else if (argc==17 && !strcmp(arg[1],"--case")) run_case(arg,NULL);
+    else if (argc==18 && !strcmp(arg[1],"--case-sc")) run_case(arg,arg[17]);
     else if (argc==8 && !strcmp(arg[1],"--stage")) stage_weights(arg);
     else if (argc==14 && !strcmp(arg[1],"--ps")) run_ps(arg);
     else {
         fputs("loader --identify MAGIC ABI CAPS GEOM PROFILE\n"
               "loader --measure MHZ CYCLES TOKENS READ_BYTES WRITE_BYTES\n"
               "loader --case PROFILE MHZ MMIO MMIO_OFF DDR DDR_OFF APERTURE INIT NPC VC SRAM DUMP SERIAL READ_BYTES WRITE_BYTES\n"
+              "loader --case-sc (all --case arguments) SC_BIN\n"
               "loader --stage MMIO MMIO_OFF DDR DDR_OFF POOL WEIGHT_IMAGE\n"
               "loader --ps MHZ MMIO MMIO_OFF DDR DDR_OFF POOL NPC VC FRAME_OFF SEED0 SEED1 STEPS\n",stderr);
         return 2;
