@@ -30,9 +30,9 @@ module c32_g64_tile_tb;
   wire [31:0] sc_cycles;
   integer cycle=0,start_at,last_b=-1,vc_cycles=0,tma_cycles=0,overlap=0;
   int q_count[0:6];
-  int fw_rows,vc_words;
+  int fw_rows,vc_words,n_sc;
   reg [4:0] r_id=0;
-  reg b_valid=0;
+  reg b_valid=0,r_from_output=0;
   wire arready=r_left==0;
   wire awready=w_left==0 && b_due==0 && !b_valid;
   wire wready=w_left>0;
@@ -47,7 +47,7 @@ module c32_g64_tile_tb;
     .vc_cfg_we(cfg),.vc_cfg_addr(vc_addr),.vc_cfg_data(vc_data),.vc_cfg_ready(cfg_ready),
     .rx_valid(put),.rx_addr(put_addr),.rx_data(put_data),.rx_ready(rx_ready),.rx_error(rx_error),
     .arvalid(av),.arready(arready),.araddr(araddr),.arlen(arlen),.arid(arid),
-    .rvalid(rvalid),.rready(rr),.rid(r_id),.rdata(input_mem[r_ptr]),.rlast(r_left==1),
+    .rvalid(rvalid),.rready(rr),.rid(r_id),.rdata(r_from_output ? output_mem[r_ptr] : input_mem[r_ptr]),.rlast(r_left==1),
     .awvalid(awv),.awready(awready),.awaddr(awaddr),.awlen(awlen),.wvalid(wv),.wready(wready),
     .wdata(wdata),.wstrb(wstrb),.wlast(last),.bvalid(b_valid),.bresp(2'b0),.bready(br),
     .bench_push(push),.bench_queue(queue),.bench_tc_busy(tc),.bench_tc_panel(),.bench_tc_done(),
@@ -68,10 +68,13 @@ module c32_g64_tile_tb;
         q_count[queue]<=q_count[queue]+1;
       end
       if(av && arready) begin
-        if(araddr<DDR || araddr+64*(1+int'(arlen))>DDR+64*n_in ||
-           araddr[5:0]!=0 || int'(araddr[11:0])+64*(1+int'(arlen))>4096)
+        if(araddr[5:0]!=0 || int'(araddr[11:0])+64*(1+int'(arlen))>4096 ||
+           !((araddr>=DDR && araddr+64*(1+int'(arlen))<=DDR+64*n_in) ||
+             (araddr>=OUTPUT && araddr+64*(1+int'(arlen))<=OUTPUT+64*n_out)))
           $fatal(1,"illegal AXI AR");
-        r_ptr<=int'((araddr-DDR)>>6); r_left<=1+int'(arlen); r_id<=arid;
+        r_from_output<=araddr>=OUTPUT;
+        r_ptr<=int'((araddr-(araddr>=OUTPUT ? OUTPUT : DDR))>>6);
+        r_left<=1+int'(arlen); r_id<=arid;
         r_due<=cycle+RTT; ar_count<=ar_count+1;
       end
       if(rvalid && rr) begin
@@ -97,7 +100,8 @@ module c32_g64_tile_tb;
     if (!$value$plusargs("case=%s",path) || !$value$plusargs("fw_rows=%d",fw_rows)
         || !$value$plusargs("vc_words=%d",vc_words) || fw_rows<1 || fw_rows>256 || vc_words<1 || vc_words>512)
       $fatal(1,"invalid DN fixture args");
-    if (!$value$plusargs("sc_words=%d",sc_words) || sc_words<1 || sc_words>512 ||
+    if (!$value$plusargs("n_sc=%d",n_sc)) n_sc=1;
+    if (!$value$plusargs("sc_words=%d",sc_words) || sc_words<0 || sc_words>512 ||
         !$value$plusargs("n_in=%d",n_in) || n_in<1 || n_in>INPUT_ROWS ||
         !$value$plusargs("n_out=%d",n_out) || n_out<1 || n_out>OUT_ROWS ||
         !$value$plusargs("n_read=%d",n_read) || !$value$plusargs("n_tc=%d",n_tc) ||
@@ -110,7 +114,7 @@ module c32_g64_tile_tb;
     $readmemh({path,"/expected.hex"},expect_mem,0,n_out-1);
     $readmemh({path,"/npc.hex"},firmware,0,fw_rows-1);
     $readmemh({path,"/vc.hex"},ucode,0,vc_words-1);
-    $readmemh({path,"/sc.hex"},sc_code,0,sc_words-1);
+    if(sc_words>0) $readmemh({path,"/sc.hex"},sc_code,0,sc_words-1);
     repeat(5) @(negedge clk);
     rst=0;
     for(int row=0;row<fw_rows;row++) begin
@@ -133,8 +137,9 @@ module c32_g64_tile_tb;
     @(negedge clk);
     if(active || fault || last_b<start_at || last_b>=cycle || b_count!=aw_count ||
        r_count!=n_read || w_count!=n_out || q_count[0]!=n_ld0 || q_count[1]!=n_ld1 ||
-       q_count[2]!=n_st || q_count[3]!=n_tc || q_count[4]!=n_vc || q_count[5]!=1 || q_count[6]!=0)
+       q_count[2]!=n_st || q_count[3]!=n_tc || q_count[4]!=n_vc || q_count[5]!=n_sc || q_count[6]!=0)
       $fatal(1,"wrong retirement schedule");
+    $writememh({path,"/observed.hex"},output_mem,0,n_out-1);
     for(int row=0;row<n_out;row++)
       if(output_mem[row]!==expect_mem[row]) $fatal(1,"wrong DDR output at row %0d",row);
     $display("C32_G64_TILE_PASS cycles=%0d last_b=%0d vc_busy=%0d tma_busy=%0d vc_tma_overlap=%0d ar=%0d aw=%0d b=%0d checked=%0d sc_cycles=%0d",

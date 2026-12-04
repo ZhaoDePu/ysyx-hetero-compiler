@@ -16,9 +16,19 @@
 #include <vector>
 
 namespace {
+uint64_t npc_trace_instructions = 0;
+int npc_last_pc = 0, npc_last_exception = -1;
+std::array<unsigned,16> recent_npc_pc{};
+}
+
+extern "C" void npc_ebreak(int, int, int) {}
+extern "C" void npc_trace_inst(int pc, int) { recent_npc_pc[npc_trace_instructions++ & 15] = unsigned(pc); npc_last_pc = pc; }
+extern "C" void npc_trace_exception(int cause) { npc_last_exception = cause; }
+
+namespace {
 constexpr uint64_t base = 0x800000000ull;
 constexpr uint64_t default_result_offset = 0x1000000;
-constexpr uint64_t ddr_size = 0x1010000;
+constexpr uint64_t ddr_size = 0x2010000;
 constexpr unsigned line = 64;
 
 using Bytes = std::vector<uint8_t>;
@@ -54,9 +64,13 @@ void tick(Vprojection_tb& t) {
 int main(int argc,char** argv) try {
     if (argc != 6 && argc != 13 && argc != 14)
         throw std::runtime_error("case out latency serialize tcm=fw|put [LD0 LD1 ST TC VC SC NET [output_offset]]");
-    Verilated::commandArgs(argc,argv);
+    // Match the FPGA synthesis setting for an architectural EBREAK.
+    std::vector<const char*> verilator_args(argv,argv+argc);
+    verilator_args.push_back("+npc-ebreak-trap");
+    Verilated::commandArgs(int(verilator_args.size()),verilator_args.data());
     const std::string dir=argv[1], out=argv[2];
     const unsigned latency = std::stoul(argv[3]);
+    const bool capture_mismatch = std::getenv("VALENCE_TEST_CAPTURE_MISMATCH")!=nullptr;
     const bool inject_final_b = std::getenv("VALENCE_TEST_FAIL_LAST_B")!=nullptr;
     const bool serial=std::stoul(argv[4])!=0, fw=std::string(argv[5])=="fw";
     const auto code=load(dir+"/npc.bin"), before=load(dir+"/ddr_init.bin"), golden=load(dir+"/ddr_expected.bin");
@@ -84,7 +98,7 @@ int main(int argc,char** argv) try {
     Vprojection_tb t;
     t.clk=0;t.rst=1;t.host_serialize=serial;t.host_start=0;
     t.arready=0;t.awready=0;t.wready=0;t.rvalid=0;t.bvalid=0;
-    t.rid=0;t.rlast=0;t.bresp=0;t.sc_prog_we=0;t.sc_bench_enable=has_sc;t.rx_valid=0;t.fw_tcm_we=0;t.vc_cfg_we=0;
+    t.rid=0;t.rlast=0;t.bresp=0;t.sc_prog_we=0;t.sc_bench_enable=has_sc || std::getenv("VALENCE_TEST_LONG_JOB")!=nullptr;t.rx_valid=0;t.fw_tcm_we=0;t.vc_cfg_we=0;
     for(int i=0;i<4;++i)tick(t);
     t.rst=0;
     for(int i=0;i<4;++i)tick(t);
@@ -133,9 +147,9 @@ int main(int argc,char** argv) try {
     std::deque<uint64_t> bq;
     std::array<unsigned,7> queues{};
     uint64_t rd=0,wr=0,nb=0,ar=0,aw=0,busy=0,panel=0,tcd=0,acks=0,accepted=0;
-    uint64_t last_b=0, vc_busy=0, tma_busy=0, vc_tma_overlap=0, tc_tma_overlap=0;
+    uint64_t last_b=0, vc_busy=0, tma_busy=0, vc_tma_overlap=0, tc_tma_overlap=0, npc_active=0, vc_tc_overlap=0;
     int read_in_progress=-1;
-    bool failing_b_accepted=false;
+    bool failing_b_accepted=false, mailbox_mismatch=false;
     for (uint64_t cycles=1; cycles<6000000; ++cycles) {
         t.arready=1;
         t.awready=wq.size()<32;
@@ -166,21 +180,37 @@ int main(int argc,char** argv) try {
                           << ",\"original_ddr_bytes_unchanged\":" << before.size() << "}\n";
                 return 0;
             }
+            std::cerr << "fault flags=0x" << std::hex << t.bench_fault_flags
+                      << " npc_last_pc=0x" << npc_last_pc << std::dec
+                      << " npc_exception=" << npc_last_exception
+                      << " vc_pc=" << t.bench_vc_pc << " B=" << nb << " Wbytes=" << wr << '\n';
+            std::cerr << "recent NPC trace PCs:";
+            for (unsigned i=0;i<16;++i) std::cerr << ' ' << std::hex << recent_npc_pc[(npc_trace_instructions+i)&15];
+            std::cerr << std::dec << '\n';
             throw std::runtime_error("controller fault at "+std::to_string(cycles));
         }
         if(t.bench_push) {
             if(t.bench_queue>=7)throw std::runtime_error("illegal VQ queue");
             ++queues[t.bench_queue];
         }
+        npc_active+=t.bench_npc_live;
+        vc_tc_overlap+=t.bench_vc_busy && t.bench_tc_busy;
         vc_busy+=t.bench_vc_busy;
         tma_busy+=t.bench_tma_busy;
         vc_tma_overlap+=t.bench_vc_busy && t.bench_tma_busy;
         tc_tma_overlap+=t.bench_tc_busy && t.bench_tma_busy;
         busy+=t.bench_tc_busy;panel+=t.bench_tc_panel;tcd+=t.bench_tc_done;
         if(t.bench_tc_result){
-            if (accepted>=tc_count || t.bench_result_epoch!=t.epoch ||
-                t.bench_result_word!=packed(mailbox.data()+4*accepted))
-                throw std::runtime_error("mailbox value/epoch mismatch at "+std::to_string(accepted));
+            if (accepted>=tc_count) throw std::runtime_error("excess mailbox results");
+            const auto expected=packed(mailbox.data()+4*accepted);
+            if (t.bench_result_epoch!=t.epoch || t.bench_result_word!=expected) {
+                std::cerr << "mailbox index=" << accepted << " cycle=" << cycles
+                          << " data=0x" << std::hex << t.bench_result_word
+                          << " expected=0x" << expected << std::dec
+                          << " result_epoch=" << t.bench_result_epoch << " epoch=" << t.epoch << '\n';
+                mailbox_mismatch = true;
+                if (!capture_mismatch) throw std::runtime_error("mailbox value/epoch mismatch");
+            }
             ++accepted;
         }
         if(t.bench_mailbox_ack && ++acks!=t.bench_ack_word)throw std::runtime_error("mailbox ACK order mismatch");
@@ -195,11 +225,15 @@ int main(int argc,char** argv) try {
             save(out,found);
             unsigned different=0;
             for (unsigned i=0;i<golden.size();++i) different += found[i]!=golden[i];
-            if (different) throw std::runtime_error("DDR bytes differ: "+std::to_string(different));
+            if (different || mailbox_mismatch)
+                throw std::runtime_error("DDR bytes differ: "+std::to_string(different)
+                    + (mailbox_mismatch ? "; mailbox mismatch" : ""));
             std::cout << "{\"status\":\"PASS\",\"cycles\":" << cycles
                 << ",\"tc_busy_cycles\":" << busy << ",\"tc_issue_cycles\":" << panel
                 << ",\"sc_cycles\":" << t.bench_sc_cycles << ",\"vc_busy_cycles\":" << vc_busy << ",\"tma_busy_cycles\":" << tma_busy
                 << ",\"vc_tma_overlap_cycles\":" << vc_tma_overlap << ",\"tc_tma_overlap_cycles\":" << tc_tma_overlap
+                << ",\"npc_live_cycles\":" << npc_active
+                << ",\"npc_trace_instructions\":" << npc_trace_instructions << ",\"vc_tc_overlap_cycles\":" << vc_tc_overlap
                 << ",\"tc_jobs\":" << tcd << ",\"mailbox_acks\":" << acks
                 << ",\"ar_bursts\":" << ar << ",\"aw_bursts\":" << aw << ",\"b_responses\":" << nb
                 << ",\"ddr_read_bytes\":" << rd << ",\"ddr_write_bytes\":" << wr

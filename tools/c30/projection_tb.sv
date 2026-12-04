@@ -20,11 +20,12 @@ module projection_tb (
   output wire bench_tc_busy,bench_tc_panel,bench_tc_done,
   output wire bench_tc_result,output wire [31:0] bench_result_word,bench_result_epoch,
   output wire bench_mailbox_ack,output wire [31:0] bench_ack_word,
-  output wire bench_vc_busy,bench_tma_busy,
-  output wire bench_debug
+  output wire bench_vc_busy,bench_tma_busy,bench_npc_live,
+  output wire bench_debug, output reg [11:0] bench_fault_flags,
+  output wire [8:0] bench_vc_pc
 );
   localparam [47:0] BASE=48'h000800000000;
-  localparam [47:0] LIMIT=BASE+48'h01010000-48'd1;
+  localparam [47:0] LIMIT=BASE+48'h02010000-48'd1;
   valence_s28_gen2_tile_top dut (
 `ifdef PROJECTION_FPGA
     .fw_tcm_we(fw_tcm_we),.fw_tcm_addr(fw_tcm_addr),.fw_tcm_data(fw_tcm_data),.fw_tcm_strb(4'hf),
@@ -60,5 +61,13 @@ module projection_tb (
   assign bench_ack_word=dut.front.ctrl.dd;
   assign bench_vc_busy=dut.vc.state!=0;
   assign bench_tma_busy=|dut.front.tma.active;
+  assign bench_npc_live=dut.front.ctrl.active && !dut.front.ctrl.halted;
+  assign bench_vc_pc=dut.vc.vc.pc;
+  always @(posedge clk) begin
+    if (rst || host_start) bench_fault_flags <= 0;
+    else bench_fault_flags <= bench_fault_flags | {2'd0,dut.vc.vc_fault,
+        dut.vc.io_fault,dut.front.ctrl.error && dut.front.ctrl.dv,dut.front.ctrl.trap,
+        dut.front.t_failed,dut.sc_fail,dut.vc_fail,dut.tc_fail};
+  end
   assign bench_debug=dut.tc.mem_valid;
 endmodule
