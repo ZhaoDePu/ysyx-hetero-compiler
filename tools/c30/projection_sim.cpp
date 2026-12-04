@@ -57,16 +57,18 @@ int main(int argc,char** argv) try {
     Verilated::commandArgs(argc,argv);
     const std::string dir=argv[1], out=argv[2];
     const unsigned latency = std::stoul(argv[3]);
+    const bool inject_final_b = std::getenv("VALENCE_TEST_FAIL_LAST_B")!=nullptr;
     const bool serial=std::stoul(argv[4])!=0, fw=std::string(argv[5])=="fw";
     const auto code=load(dir+"/npc.bin"), before=load(dir+"/ddr_init.bin"), golden=load(dir+"/ddr_expected.bin");
     const auto mailbox=load(dir+"/mailbox_expected.bin"), vc=load(dir+"/vc.bin");
     const uint64_t result_offset=argc==14 ? std::stoull(argv[13],nullptr,0) : default_result_offset;
-    if (golden.empty() || golden.size()%128 || mailbox.size()!=golden.size()/32
+    if (golden.empty() || golden.size()%line || mailbox.size()%4
+        || (argc==6 && (golden.size()%128 || mailbox.size()!=golden.size()/32))
         || code.empty() || code.size()%64 || code.size()>16384 || before.size()>result_offset
         || result_offset%64 || result_offset>ddr_size || golden.size()>ddr_size-result_offset
         || vc.empty() || vc.size()>2048 || vc.size()%4)
         throw std::runtime_error("invalid case geometry");
-    const unsigned tc_count=golden.size()/128;
+    const unsigned tc_count=mailbox.size()/4;
     std::array<unsigned,7> expected_pushes{1+(tc_count+1)/2,tc_count/2,1,tc_count,0,0,0};
     if (argc>=13)
         for (unsigned i=0;i<expected_pushes.size();++i)
@@ -78,7 +80,7 @@ int main(int argc,char** argv) try {
     Vprojection_tb t;
     t.clk=0;t.rst=1;t.host_serialize=serial;t.host_start=0;
     t.arready=0;t.awready=0;t.wready=0;t.rvalid=0;t.bvalid=0;
-    t.rid=0;t.rlast=0;t.rx_valid=0;t.fw_tcm_we=0;t.vc_cfg_we=0;
+    t.rid=0;t.rlast=0;t.bresp=0;t.rx_valid=0;t.fw_tcm_we=0;t.vc_cfg_we=0;
     for(int i=0;i<4;++i)tick(t);
     t.rst=0;
     for(int i=0;i<4;++i)tick(t);
@@ -123,13 +125,15 @@ int main(int argc,char** argv) try {
     std::deque<uint64_t> bq;
     std::array<unsigned,7> queues{};
     uint64_t rd=0,wr=0,nb=0,ar=0,aw=0,busy=0,panel=0,tcd=0,acks=0,accepted=0;
-    uint64_t last_b=0;
+    uint64_t last_b=0, vc_busy=0, tma_busy=0, vc_tma_overlap=0, tc_tma_overlap=0;
     int read_in_progress=-1;
+    bool failing_b_accepted=false;
     for (uint64_t cycles=1; cycles<6000000; ++cycles) {
         t.arready=1;
         t.awready=wq.size()<32;
         t.wready=!wq.empty();
         t.bvalid=!bq.empty() && bq.front()<=cycles;
+        t.bresp=(inject_final_b && t.bvalid && bq.size()==1 && wq.empty() && wr==golden.size()) ? 2 : 0;
         if (read_in_progress<0) {
             // Select a ready ID and rotate priority across IDs; once chosen,
             // hold every payload stable until the DUT consumes it.
@@ -145,12 +149,25 @@ int main(int argc,char** argv) try {
             for(unsigned j=0;j<line/4;j++)t.rdata[j]=packed(memory.data()+b.offset+4*j);
         }
         t.eval();
-        if(t.fault || t.timeout_irq)
+        if(t.fault || t.timeout_irq) {
+            if(t.fault && !t.timeout_irq && t.irq && !t.active && failing_b_accepted) {
+                if (!std::equal(before.begin(),before.end(),memory.begin()))
+                    throw std::runtime_error("failed B altered original DDR bytes");
+                std::cout << "{\"status\":\"PASS_FAIL_B_REJECTED\",\"cycles\":" << cycles
+                          << ",\"last_failed_b_cycle\":" << last_b
+                          << ",\"original_ddr_bytes_unchanged\":" << before.size() << "}\n";
+                return 0;
+            }
             throw std::runtime_error("controller fault at "+std::to_string(cycles));
+        }
         if(t.bench_push) {
             if(t.bench_queue>=7)throw std::runtime_error("illegal VQ queue");
             ++queues[t.bench_queue];
         }
+        vc_busy+=t.bench_vc_busy;
+        tma_busy+=t.bench_tma_busy;
+        vc_tma_overlap+=t.bench_vc_busy && t.bench_tma_busy;
+        tc_tma_overlap+=t.bench_tc_busy && t.bench_tma_busy;
         busy+=t.bench_tc_busy;panel+=t.bench_tc_panel;tcd+=t.bench_tc_done;
         if(t.bench_tc_result){
             if (accepted>=tc_count || t.bench_result_epoch!=t.epoch ||
@@ -160,6 +177,7 @@ int main(int argc,char** argv) try {
         }
         if(t.bench_mailbox_ack && ++acks!=t.bench_ack_word)throw std::runtime_error("mailbox ACK order mismatch");
         if(t.irq) {
+            if (inject_final_b) throw std::runtime_error("SLVERR did not fault the job");
             if(!last_b || !bq.empty() || !wq.empty() || t.active || cycles<=last_b)
                 throw std::runtime_error("IRQ is not after the final B");
             if (tcd!=tc_count || acks!=tc_count || accepted!=tc_count ||
@@ -172,6 +190,8 @@ int main(int argc,char** argv) try {
             if (different) throw std::runtime_error("DDR bytes differ: "+std::to_string(different));
             std::cout << "{\"status\":\"PASS\",\"cycles\":" << cycles
                 << ",\"tc_busy_cycles\":" << busy << ",\"tc_issue_cycles\":" << panel
+                << ",\"vc_busy_cycles\":" << vc_busy << ",\"tma_busy_cycles\":" << tma_busy
+                << ",\"vc_tma_overlap_cycles\":" << vc_tma_overlap << ",\"tc_tma_overlap_cycles\":" << tc_tma_overlap
                 << ",\"tc_jobs\":" << tcd << ",\"mailbox_acks\":" << acks
                 << ",\"ar_bursts\":" << ar << ",\"aw_bursts\":" << aw << ",\"b_responses\":" << nb
                 << ",\"ddr_read_bytes\":" << rd << ",\"ddr_write_bytes\":" << wr
@@ -186,6 +206,7 @@ int main(int argc,char** argv) try {
         }
         const bool read=t.rvalid && t.rready, addr=t.arvalid && t.arready;
         const bool wa=t.awvalid && t.awready, write=t.wvalid && t.wready, ret=t.bvalid && t.bready;
+        const bool bad_b=ret && t.bresp;
         const auto new_araddr=t.araddr,new_awaddr=t.awaddr;
         const auto rid=t.arid;
         const unsigned new_alen=unsigned(t.arlen)+1,new_wlen=unsigned(t.awlen)+1;
@@ -201,7 +222,7 @@ int main(int argc,char** argv) try {
             if(rq[rid].n) throw std::runtime_error("duplicate in-flight ARID");
             rq[rid]={checked_span(new_araddr,new_alen),cycles+latency,new_alen};++ar;
         }
-        if(ret){++nb;last_b=cycles;bq.pop_front();}
+        if(ret){++nb;last_b=cycles;bq.pop_front();failing_b_accepted|=bad_b;}
         if(write) {
             auto& b=wq.front();
             if(last!=(b.n==1)) throw std::runtime_error("WLAST mismatch");

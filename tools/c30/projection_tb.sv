@@ -13,11 +13,12 @@ module projection_tb (
   input wire [511:0] rdata,input wire rlast,
   output wire awvalid,input wire awready,output wire [47:0] awaddr,output wire [7:0] awlen,
   output wire wvalid,input wire wready,output wire [511:0] wdata,output wire [63:0] wstrb,output wire wlast,
-  input wire bvalid,output wire bready,
+  input wire bvalid,input wire [1:0] bresp,output wire bready,
   output wire bench_push,output wire [2:0] bench_queue,
   output wire bench_tc_busy,bench_tc_panel,bench_tc_done,
   output wire bench_tc_result,output wire [31:0] bench_result_word,bench_result_epoch,
   output wire bench_mailbox_ack,output wire [31:0] bench_ack_word,
+  output wire bench_vc_busy,bench_tma_busy,
   output wire bench_debug
 );
   localparam [47:0] BASE=48'h000800000000;
@@ -35,7 +36,7 @@ module projection_tb (
     .arvalid(arvalid),.arready(arready),.araddr(araddr),.arlen(arlen),.arid(arid),
     .rvalid(rvalid),.rready(rready),.rid(rid),.rdata(rdata),.rresp(2'd0),.rlast(rlast),
     .awvalid(awvalid),.awready(awready),.awaddr(awaddr),.awlen(awlen),.wvalid(wvalid),
-    .wready(wready),.wdata(wdata),.wstrb(wstrb),.wlast(wlast),.bvalid(bvalid),.bready(bready),.bresp(2'd0),
+    .wready(wready),.wdata(wdata),.wstrb(wstrb),.wlast(wlast),.bvalid(bvalid),.bready(bready),.bresp(bresp),
     .rx_valid(rx_valid),.rx_ready(rx_ready),.rx_error(rx_error),.rx_addr(rx_addr),.rx_epoch(epoch),
     .rx_data(rx_data),.rx_mask(64'hffffffffffffffff),.rx_signal(1'b0),.rx_mailbox(3'd0),.rx_delta(32'd0),
     .arrive(1'b0),.barrier_valid(),.barrier_ready(1'b1),.barrier_epoch(),
@@ -55,5 +56,7 @@ module projection_tb (
   assign bench_mailbox_ack= dut.front.ctrl.dv && dut.front.ctrl.dw &&
                             dut.front.ctrl.da==32'h1000009c && dut.front.ctrl.ready;
   assign bench_ack_word=dut.front.ctrl.dd;
+  assign bench_vc_busy=dut.vc.state!=0;
+  assign bench_tma_busy=|dut.front.tma.active;
   assign bench_debug=dut.tc.mem_valid;
 endmodule

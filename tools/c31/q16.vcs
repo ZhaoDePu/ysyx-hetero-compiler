@@ -1,0 +1,45 @@
+
+# s32 Q16.16 -> binary32, in place, exactly one FP32 rounding step.
+# sat(t + INT_MAX + 1) - sat(t + INT_MAX) is 1 precisely when t < 0.
+# Shifting t with wrapping IMAC exposes successive bits to this sign test.
+@Q16_TO_FP32
+CONST s6 0x0000
+CONST s7 0x3f80
+EXEC s0 s7 s7 s6 12 0 0
+CONST s5 0xbf80
+EXEC s1 s5 s7 s6 12 0 0
+EXEC s2 s0 s0 s6 3 0 0
+CONST s7 0x8000
+EXEC s3 s1 s0 s7 4 0 0
+CONST s4 0x4b40
+CONST s5 0x3780
+LOOP work
+LOAD v0 0
+EXEC v1 v0 s3 s6 3 0 0
+EXEC v2 v1 s0 s6 3 0 0
+EXEC v3 v2 s1 v1 4 0 0
+EXEC v0 v0 s2 s6 4 0 0
+LOOP 15
+EXEC v1 v0 s3 s6 3 0 0
+EXEC v2 v1 s0 s6 3 0 0
+EXEC v2 v1 s1 v2 4 0 0
+EXEC v3 v3 s2 v2 4 0 0
+EXEC v0 v0 s2 s6 4 0 0
+AGAIN
+EXEC v4 s6 s6 s6 3 0 0
+LOOP 16
+EXEC v1 v0 s3 s6 3 0 0
+EXEC v2 v1 s0 s6 3 0 0
+EXEC v2 v1 s1 v2 4 0 0
+EXEC v4 v4 s2 v2 4 0 0
+EXEC v0 v0 s2 s6 4 0 0
+AGAIN
+EXEC v3 v3 s4 s6 3 0 0
+EXEC v3 v3 s4 s6 11 0 0
+EXEC v4 v4 s4 s6 3 0 0
+EXEC v4 v4 s4 s6 11 0 0
+EXEC v4 v4 s5 s6 1 0 0
+EXEC v3 v3 v4 s6 0 0 0
+STORE v3 0
+AGAIN
+END

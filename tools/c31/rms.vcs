@@ -1,0 +1,23 @@
+
+# slots: hidden 0, gamma 1, output 2, epsilon 3, reciprocal dimension 4.
+# For Qwen an offline gamma tensor includes the checkpoint's +1 offset.
+@QWEN_RMS
+CONST s0 0x0000
+LOOP work
+LOAD v0 0
+EXEC s1 v0 v0 v0 9 0 0
+EXEC s0 s0 s1 v0 0 0 0
+AGAIN
+LOAD s1 4
+EXEC s0 s0 s1 v0 1 0 0
+LOAD s1 3
+EXEC s0 s0 s1 v0 0 0 0
+EXEC s0 s0 v0 v0 6 1 0
+LOOP work
+LOAD v0 0
+LOAD v1 1
+EXEC v0 v0 s0 v0 1 0 0
+EXEC v0 v0 v1 v0 1 0 0
+STORE v0 2
+AGAIN
+END
