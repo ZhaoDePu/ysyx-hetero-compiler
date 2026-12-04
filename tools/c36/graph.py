@@ -27,6 +27,9 @@ class StageGraph(ReplayGraph):
         self.init.extend(data)
         return start
 
+    def weight_load(self,name,addr,pitch,groups):
+        return transfer(name,0,addr,WEIGHT,pitch).descriptor
+
     def project(self, name, image, row, x, act, cast_entry):
         offset, size, n, k, group, fmt = row
         groups, tiles = k//64, n//32
@@ -58,7 +61,7 @@ class StageGraph(ReplayGraph):
         for first in range(0,tiles,252):
             count=min(252,tiles-first)
             addr=DDR+offset+first*pitch
-            ld=transfer(name,0,addr,WEIGHT,pitch).descriptor
+            ld=self.weight_load(name,addr,pitch,groups)
             cfg=transfer(name,1,addr+1024,CFG,128,groups,1152,192).descriptor
             self.stepped(count,pitch,ld,cfg,3,job)
             self.vc(cast_entry,count,TC_OUT,10,2)

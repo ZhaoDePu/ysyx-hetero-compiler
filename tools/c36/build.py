@@ -78,7 +78,7 @@ def prepare_history(root, index, pool, layer, obj):
     return pieces
 
 
-def head(graph, normalized, weight, offset, pitch, spans, pcs):
+def head(graph, normalized, weight, offset, pitch, spans, pcs, *, on_window=None):
     g=graph
     end=offset+spans[-1][1]//32*pitch
     with weight.open("rb") as f:
@@ -101,7 +101,10 @@ def head(graph, normalized, weight, offset, pitch, spans, pcs):
         g.sync(3)
         g.vc(pcs["top"],len(logits)//512,base,12,5)
         g.sync(16)
-        wins.append(winner(g,logits,lo,slot,base))
+        result=winner(g,logits,lo,slot,base)
+        if on_window is not None:
+            on_window(g,result)
+        wins.append(result)
         values.append(logits)
     setup(g,256,base)
     for i,item in enumerate(wins):

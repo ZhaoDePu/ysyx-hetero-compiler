@@ -2,15 +2,24 @@
 #include "ps_relay.h"
 #include <string.h>
 
+enum c30_profile c30_select_plan(uint32_t magic,uint32_t abi,uint32_t caps,uint32_t required_caps)
+{
+    const uint32_t gen22=UINT32_C(0x1f77);
+    if(magic!=C30_MAGIC || abi>>16!=2 || (caps&required_caps)!=required_caps)
+        return C30_AUTO;
+    if((abi&0xffffu)>=2 && (caps&gen22)==gen22) return C30_GEN22;
+    if(abi==C30_ABI && (caps&255u)==255u) return C30_P2C;
+    if(abi==C30_ABI && caps==63u) return C30_P2B;
+    return C30_AUTO;
+}
+
 int c30_identify(uint32_t magic,uint32_t abi,uint32_t caps,uint32_t geom,
                  enum c30_profile required,enum c30_profile *found)
 {
-    enum c30_profile got;
-    if (magic!=C30_MAGIC || abi!=C30_ABI || geom!=C30_GEOM) return -1;
-    if ((caps&255u)==255u) got=C30_P2C;
-    else if (caps==63u) got=C30_P2B;
-    else return -1;
-    if (required!=C30_AUTO && required!=got) return -1;
+    (void)geom;
+    enum c30_profile got=c30_select_plan(magic,abi,caps,0);
+    if((got!=C30_P2C && got!=C30_P2B) || (required!=C30_AUTO && required!=got))
+        return -1;
     *found=got;
     return 0;
 }

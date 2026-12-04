@@ -8,7 +8,7 @@
 #define C30_DDR_BASE UINT64_C(0x800000000)
 #define C30_DDR_SIZE UINT64_C(0x60000000)
 
-enum c30_profile { C30_AUTO, C30_P2B, C30_P2C };
+enum c30_profile { C30_AUTO, C30_P2B, C30_P2C, C30_GEN22 };
 
 struct c30_metrics {
     double milliseconds;
@@ -16,6 +16,9 @@ struct c30_metrics {
     double read_gbps;
     double write_gbps;
 };
+
+/* Capability negotiation for plans that declare their own required mask. */
+enum c30_profile c30_select_plan(uint32_t magic,uint32_t abi,uint32_t caps,uint32_t required_caps);
 
 int c30_identify(uint32_t magic,uint32_t abi,uint32_t caps,uint32_t geom,
                  enum c30_profile required,enum c30_profile *found);

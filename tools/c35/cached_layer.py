@@ -7,7 +7,7 @@ import numpy as np
 
 from tools.c30.schedule import transfer
 from tools.c33.ffn_graph import LIVE
-from tools.c33.quant_case import DDR, fixture, vc_descriptor
+from tools.c33.quant_case import DDR, fixture
 from tools.c34.layers import AttentionLayer, KVA, ROTA, data, fp
 from tools.c34.execution import RESULT
 from tools.c34 import kv_program, micro
@@ -47,7 +47,7 @@ class CachedLayer(AttentionLayer):
         reset_addr = g.external(reset)
         mix = g.output(data(self.x["pv"]))
         gated = g.output(data(self.x["o_input"]))
-        update = vc_descriptor(self.pc["update"], 16, KVA, 4)
+        update = g.vc_word(self.pc["update"], 16, KVA, 4)
         for h in range(8):
             kvh = h//4
             g.tma(0, reset_addr, KVA+3*HEAD, 5*HEAD)
@@ -75,7 +75,7 @@ class CachedLayer(AttentionLayer):
         x, g = self.x, self.g
         if initial is None:
             initial = g.external(data(x["layer_input"]))
-        theta = g.external(data(x["theta"]))
+        theta = self.theta_source if hasattr(self,"theta_source") else g.external(data(x["theta"]))
         n = x["normalized"]
         with self.model.open("rb") as weights:
             act = self.norm_quant(initial, x["input_gamma"], n)

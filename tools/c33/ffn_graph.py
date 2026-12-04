@@ -25,8 +25,8 @@ LIVE = VC - 0x1000
 def layer_matrices(blob, layer):
     magic, version, count, lo, mat, aux, windows, hidden, inter, vocab, ctx, nmat, naux, *_ = (
         C31_HEADER.unpack_from(blob))
-    if (magic, version, count, hidden, inter, vocab) != (b"C31L", 1, 25, 1024, 3584, 248320):
-        raise ValueError("expected the 0.8B C31L layer table")
+    if (magic, version, count, vocab) != (b"C31L", 1, 25, 248320) or (hidden,inter) not in ((1024,3584),(2048,6144)):
+        raise ValueError("expected a supported native Qwen3.5 C31L layer table")
     if not (lo == C31_HEADER.size and mat == lo+count*LAYER.size and aux == mat+nmat*MATRIX.size
             and windows == aux+8*naux and len(blob) == windows+32 and 0 <= layer < 24 and ctx in (128, 2048)):
         raise ValueError("invalid C31L table extents")
@@ -85,8 +85,11 @@ class Graph:
         op = transfer("graph", q, DDR+ext, memory, n, rows, es, ls)
         self.issue(q, op.descriptor)
 
+    def vc_word(self, pc, n, local, shift, outer=0):
+        return vc_descriptor(pc, n, local, shift, outer)
+
     def vc(self, pc, n, local, shift, outer=0):
-        self.issue(4, vc_descriptor(pc, n, local, shift, outer))
+        self.issue(4, self.vc_word(pc, n, local, shift, outer))
 
     def quant(self, values, storage, pc):
         groups = values.size//64

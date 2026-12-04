@@ -24,7 +24,7 @@ int main(void)
     assert(c30_identify(C30_MAGIC,C30_ABI,127,C30_GEOM,C30_AUTO,&p));
     assert(c30_identify(C30_MAGIC+1,C30_ABI,255,C30_GEOM,C30_AUTO,&p));
     assert(c30_identify(C30_MAGIC,C30_ABI+1,255,C30_GEOM,C30_AUTO,&p));
-    assert(c30_identify(C30_MAGIC,C30_ABI,255,C30_GEOM+1,C30_AUTO,&p));
+    assert(!c30_identify(C30_MAGIC,C30_ABI,255,C30_GEOM+1,C30_AUTO,&p) && p==C30_P2C);
     assert(!c30_window_limit(C30_DDR_BASE,64,&last) && last==C30_DDR_BASE+63);
     assert(!c30_window_limit(C30_DDR_BASE,C30_DDR_SIZE,&last) &&
            last==C30_DDR_BASE+C30_DDR_SIZE-1);
