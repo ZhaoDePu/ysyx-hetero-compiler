@@ -187,7 +187,10 @@ static int step(struct cpu *c)
     uint32_t dst=0, pc=c->pc+4;
     int save=1;
     switch(o) {
-    case 0x03: if(f!=2 || load(c,A+delta,&dst)) return -1; break;
+    case 0x03:
+        if(f==4 && a==3 && A+delta<TCM) dst=c->code[A+delta];
+        else if(f!=2 || load(c,A+delta,&dst)) return -1;
+        break;
     case 0x13:
         switch(f) {
         case 0: dst=A+delta; break;

@@ -74,7 +74,8 @@ def audit(text):
             or op in (3,0x13,0x17,0x33,0x37,0x67,0x6f) and rd>=16
             or op in (3,0x13,0x23,0x33,0x63,0x67) and rs1>=16
             or op in (0x23,0x33,0x63) and rs2>=16
-            or op in (3,0x23) and f!=2
+            or op==3 and f!=2 and not (f==4 and rs1==3)
+            or op==0x23 and f!=2
             or op==0x23 and rs1 not in (1,7)
             or op==0x33 and w>>25 not in (0,0x20)
             or op==0x73 and w not in (0x73,0x100073)):

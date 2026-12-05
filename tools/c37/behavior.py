@@ -59,13 +59,15 @@ def run(args):
     width=(args.image/"input.bin").stat().st_size
     span=0x20000000 if width==4096 else 0x60000000
     caps=0x3ef if width==4096 else 0x3ff
-    model=LayerCapture(RangedDense(args.source,args.weights,args.native),args.wave)
+    candidate_wave=getattr(args,"candidate_wave",None)
+    experimental=candidate_wave is not None
+    model=LayerCapture(RangedDense(args.source,args.weights,args.native),candidate_wave or args.wave)
     oracle=LayerCapture(RangedDense(args.source,args.weights,args.native),args.wave,
                         capture_layers=tuple(range(24)))
     active=State()
     strict=State()
     prompt=json.loads(args.prompt.read_bytes())["frozen_prompt"] if args.prompt else []
-    mtp=Replay(oracle,args.mtp,args.steps) if args.mtp else None
+    mtp=Replay(model if experimental else oracle,args.mtp,args.steps) if args.mtp else None
     if len(prompt)>args.steps or (prompt and mtp):
         raise ValueError("invalid prompt length or MTP/prompt combination")
     execute=ct.CDLL(str(args.isa)).c37_execute
@@ -74,10 +76,12 @@ def run(args):
     execute.restype=ct.c_int
     token=case["seed"]
     trace=[]
+    baseline_token=token
     for pos in range(args.steps):
         token=prompt[pos] if pos<len(prompt) else token
         expected={}
-        oracle.step(token,strict,capture=expected)
+        baseline_token=prompt[pos] if pos<len(prompt) else baseline_token
+        oracle.step(baseline_token,strict,capture=expected)
         last=expected[23]["layer_out"]
         gold=oracle.norm("model.language_model.norm",last)
         logits=oracle.lin("model.language_model.embed_tokens",gold)
@@ -89,13 +93,16 @@ def run(args):
         errors=[]
         current=model.w.embed(token)
         predicted=None
+        comparison=None
+        actual_logits=None
+        actual_norm=None
 
         def layer(_,i,mail):
-            nonlocal current,predicted
+            nonlocal current,predicted,comparison,actual_logits,actual_norm
             try:
                 if i<24:
                     current=model.layer(f"model.language_model.layers.{i}.",current,active,model.c["layer_types"][i])
-                    if not np.array_equal(as_bits(current),as_bits(expected[i]["layer_out"])):
+                    if not experimental and not np.array_equal(as_bits(current),as_bits(expected[i]["layer_out"])):
                         raise ValueError(f"L{i} differed")
                     retained.append(digest(current))
                 else:
@@ -105,8 +112,12 @@ def run(args):
                         candidate=candidate.copy()
                         candidate[list(EOS)]=-np.inf
                     predicted=int(np.argmax(candidate))
-                    if predicted!=expected_token or not np.array_equal(as_bits(candidate),as_bits(logits)):
+                    if not experimental and (predicted!=expected_token or not np.array_equal(as_bits(candidate),as_bits(logits))):
                         raise ValueError("logits/greedy token differs")
+                    if experimental:
+                        from tools.c40.precision import compare_logits
+                        comparison=compare_logits(logits,candidate)
+                        actual_logits,actual_norm=candidate,normalized
                     mail[0]=predicted
                 return 0
             except Exception as exc:
@@ -120,16 +131,24 @@ def run(args):
             raise ValueError(f"linked image failed at position {pos}, after {n.value} RV instructions: {errors}")
         active.pos+=1
         committed=state_bytes(active)
-        if len(retained)!=24 or predicted!=expected_token or committed!=state_bytes(strict):
+        if len(retained)!=24 or (not experimental and (predicted!=expected_token or committed!=state_bytes(strict))):
             raise ValueError(f"incorrect committed state at position {pos}")
         if mtp is not None:
-            mtp.observe(pos,token,predicted,gold,strict)
+            mtp.observe(pos,token,predicted,actual_norm if experimental else gold,active if experimental else strict)
         result=dict(position=pos,input=token,token=predicted,hidden_sha256=digest(gold),
                     logits_sha256=digest(logits),layers=retained,state=committed,starts=1,instructions=n.value)
+        if experimental:
+            result.update(hidden_sha256=digest(actual_norm),logits_sha256=digest(actual_logits),
+                          baseline_input=baseline_token,baseline_token=expected_token,
+                          state_exact=committed==state_bytes(strict),logit_error=comparison)
         trace.append(result)
-        print(f"position {pos}: {token} -> {predicted}, RV32E {n.value:,} instructions, 24 layers/state exact",flush=True)
+        qualifier=(f"ordered token {expected_token}, cosine {comparison['cosine']:.12f}"
+                   if experimental else "24 layers/state exact")
+        print(f"position {pos}: {token} -> {predicted}, RV32E {n.value:,} instructions, {qualifier}",flush=True)
         token=predicted
-    raw=dict(model=case["source"],scope="RV32E binary executed with Wave2-C99 layer-body semantics",steps=trace)
+        baseline_token=expected_token
+    raw=dict(model=case["source"],scope=("RV32E transport with striped Wave2-C99 arithmetic vs ordered FP32"
+             if experimental else "RV32E binary executed with Wave2-C99 layer-body semantics"),steps=trace)
     if mtp is not None: raw["mtp"]=mtp.finish()
     if prompt:
         generated=[r["token"] for r in trace[len(prompt)-1:]]
@@ -150,4 +169,5 @@ if __name__=="__main__":
     parser.add_argument("--steps",type=int,default=8)
     parser.add_argument("--mtp",type=Path)
     parser.add_argument("--prompt",type=Path)
+    parser.add_argument("--candidate-wave",type=Path)
     raise SystemExit(run(parser.parse_args()))

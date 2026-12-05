@@ -30,11 +30,11 @@ def commit(path, token):
     return {**r, "tok_s": {f"{hz/1e6:g}_MHz":hz/r["cycles"] for hz in CLOCKS}}
 
 
-def micro(path, image):
+def micro(path, image, *, names=PROBE_NAMES):
     records = events(path)
     data = image.read_bytes()
     report = {}
-    for tag,name in PROBE_NAMES.items():
+    for tag,name in names.items():
         jobs = sum(q[2] for r in records if r["event"]=="profile" for q in r["vc"] if q[0]==tag)
         wall = sum(q[1] for r in records if r["event"]=="profile" for q in r["vc"] if q[0]==tag)
         if not jobs:
@@ -74,7 +74,7 @@ def micro(path, image):
         report[name]=dict(wall=wall,jobs=jobs,classes=dict(classes),
                           arithmetic_retirement_wait=wait,sram_backpressure=memory,
                           microcode_fetch=fetch,**({"rows":jobs*128,
-                          "cycles_per_row":wall/(jobs*128)} if tag==256 else {}))
+                          "cycles_per_row":wall/(jobs*128)} if tag in (89,256,320) else {}))
     return report
 
 

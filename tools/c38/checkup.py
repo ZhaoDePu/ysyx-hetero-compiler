@@ -23,7 +23,8 @@ VC={
 }
 
 
-def profile(root,name,expected):
+def profile(root,name,expected,*,extra_labels=None):
+    vc_names=VC if extra_labels is None else {**VC,**extra_labels}
     rows=[r for r in events(root,name) if r["event"]=="profile"]
     if len(rows)!=25 or sum(r["wall"] for r in rows)!=expected["cycles"]:
         raise ValueError("incomplete per-stage cycle capture: "+name)
@@ -32,8 +33,8 @@ def profile(root,name,expected):
     for r in rows:
         labels=Counter()
         for pc,n,k in r["vc"]:
-            labels[VC[pc]]+=n
-            jobs[VC[pc]]+=k
+            labels[vc_names[pc]]+=n
+            jobs[vc_names[pc]]+=k
         cycles.update(labels)
         idle_cpu.update(dict(zip(NPC,r["idle_npc"],strict=True)))
         cpu.update(dict(zip(NPC,r["npc_port"],strict=True)))

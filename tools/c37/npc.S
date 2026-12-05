@@ -1,15 +1,19 @@
-/* Word-only RV32E scheduler. The frozen NPC TCM data port is read-only. */
+/* RV32E scheduler. TCM templates use the read-only NPC fetch bridge. */
 .option norvc
 .option norelax
 .text
 .global _start
 .macro byte dst,tmp
+#ifdef C40_NPC
+    lbu \dst,0(x3)
+#else
     andi \tmp,x3,-4
     lw \dst,0(\tmp)
     andi \tmp,x3,3
     slli \tmp,\tmp,3
     srl \dst,\dst,\tmp
     andi \dst,\dst,255
+#endif
     addi x3,x3,1
 .endm
 .macro fence mask
@@ -267,6 +271,19 @@ push_word:
     beq x6,x0,push_store
     jal x9,value
 push_store:
+#ifdef C40_COLD
+    /* For pos=0 the runtime has cleared the DN pool. The alternate macro
+     * substitutes only recurrence entry 256, keeping the generic code. */
+    addi x6,x1,64
+    bne x7,x6,c40_store
+    andi x12,x10,511
+    addi x6,x0,256
+    bne x12,x6,c40_store
+    lw x6,68(x2)
+    bne x6,x0,c40_store
+    ori x10,x10,64
+c40_store:
+#endif
     sw x10,0(x7)
     addi x7,x7,4
     srli x8,x8,1
@@ -298,10 +315,13 @@ tc_write:
     addi x6,x1,96
     bne x7,x6,tc_word
 pushed:
+#ifndef C40_NPC
     sw x0,108(x1)
     sw x0,112(x1)
     sw x0,116(x1)
     sw x0,120(x1)
+#endif
+    /* Generic CONTROL supplies no waits. Hot TC rewrites both live slots. */
     sw x0,100(x1)
     jalr x0,0(x4)
 

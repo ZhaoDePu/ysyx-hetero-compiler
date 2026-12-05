@@ -41,6 +41,10 @@ hot_pair:
     sw x0,92(x1)
     sw x0,100(x1)
 hot_pair_load:
+#ifdef C40_TICKET_PREFETCH
+    jal x0,hot_compute
+hot_load_next_bank:
+#endif
     andi x6,x13,255
     addi x10,x0,3
     bltu x6,x10,hot_compute
@@ -54,13 +58,21 @@ hot_pair_load:
     ori x8,x8,2
 hot_prefetch:
     jal x9,hot_load
+#ifdef C40_TICKET_PREFETCH
+    jal x0,hot_ack_pair
+#endif
 hot_compute:
+#ifdef C40_TICKET_PREFETCH
+    /* Snapshot current bank's LD tickets before posting the younger pair. */
+    addi x6,x0,1
+#else
     /* Relative distance 1 is the newest ticket. Use distance 2 when
      * a younger pair has already been prefetched into the other bank. */
     andi x10,x13,255
     sltiu x10,x10,3
     addi x6,x0,2
     sub x6,x6,x10
+#endif
     sw x6,108(x1)
     sw x6,112(x1)
     srli x8,x13,8
@@ -77,6 +89,14 @@ hot_compute:
     andi x8,x8,2
     addi x8,x8,1
     jal x9,hot_tc
+#ifdef C40_TICKET_PREFETCH
+    /* Both TC jobs own the current bank. The other bank was retired
+     * before this pair and can accept the next loads during TC compute. */
+    andi x6,x13,255
+    addi x10,x0,3
+    bgeu x6,x10,hot_load_next_bank
+hot_ack_pair:
+#endif
 #ifdef C39_TURBO
     jal x4,hot_ack
     jal x4,hot_ack
