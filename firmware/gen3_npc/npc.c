@@ -1,15 +1,12 @@
 #include <stdint.h>
 
-/* Transport binding, not silicon MMIO offsets: physical integration supplies
- * the addresses of the dispatcher registers and configures PC = 0x3280.
- * The dispatcher itself fetches the immutable program from TCM address 0. */
+/* Gen3 v3.2 §9; the board provides the byte addresses in this NOLOAD page. */
 struct binding {
-    uint32_t seal, budget;
-    uint32_t magic, abi, capabilities;
-    uint32_t state, start, cancel, epoch, mailbox, ack;
-    uint32_t idle, irq, fault, writes_drained;
-    uint32_t result, observed_epoch, exit_code;
+    uint32_t magic, mmio_base, disp_start_reg, disp_status_reg, disp_cancel_reg;
+    uint32_t mbx_base, expected_abi, required_caps, timeout_cycles;
+    uint32_t reserved[9];
 };
+typedef char binding_is_72_bytes[sizeof(struct binding)==72 ? 1 : -1];
 volatile struct binding control __attribute__((section(".control")));
 
 static uint32_t read32(uint32_t addr) { return *(volatile uint32_t *)(uintptr_t)addr; }
@@ -17,30 +14,25 @@ static void write32(uint32_t addr,uint32_t v) { *(volatile uint32_t *)(uintptr_t
 
 void g3_npc(void)
 {
-    const volatile uint32_t *const h=(const volatile uint32_t *)(uintptr_t)0;
-    if(control.seal!=UINT32_C(0x4e503331)) return;
-    control.exit_code=1;
-    if(read32(control.magic)!=UINT32_C(0x5a313547) || read32(control.abi)!=UINT32_C(0x00030001)
-       || h[0]!=UINT32_C(0x434d3347) || h[1]!=UINT32_C(0x00030001)) return;
-    uint32_t caps=read32(control.capabilities), flags=h[7];
-    if((caps&63u)!=63u || (flags&~7u) || (flags&1u && !(caps&2048u))
-       || (flags&2u && !(caps&64u)) || (flags&4u && !(caps&128u))) return;
-    if (!(read32(control.state)&control.idle)) return;
-    uint32_t old_epoch=read32(control.epoch);
-    __asm__ volatile("fence iorw,iorw" ::: "memory");
-    write32(control.start,1);
-    for(uint32_t i=0;i<control.budget;i++){
-        uint32_t status=read32(control.state);
-        if(status&control.fault) break;
-        if((status&(control.irq|control.writes_drained))==(control.irq|control.writes_drained)
-           && read32(control.epoch)!=old_epoch){
-            control.observed_epoch=read32(control.epoch);
-            control.result=read32(control.mailbox);
-            write32(control.ack,1);
-            control.exit_code=0;
-            return;
+    const volatile uint32_t *const image=(const volatile uint32_t *)(uintptr_t)0;
+    if(control.magic!=UINT32_C(0x32424e47) || control.expected_abi!=UINT32_C(0x00030002))
+        return;
+    const uint32_t base=control.mmio_base;
+    if(read32(base)!=UINT32_C(0x5a313547) || read32(base+4)!=control.expected_abi ||
+       (read32(base+8)&control.required_caps)!=control.required_caps ||
+       image[0]!=UINT32_C(0x434d3347) ||
+       (image[1]!=UINT32_C(0x00030001) && image[1]!=UINT32_C(0x00030002)))
+        return;
+    const uint32_t initial=read32(control.disp_status_reg);
+    if(!(initial&6u)) return;
+    const uint32_t epoch=read32(base+28)&255u;
+    for(uint32_t left=control.timeout_cycles;left;left--) {
+        const uint32_t status=read32(control.disp_status_reg);
+        if(status&8u) break;
+        if((status&36u)==36u && ((status>>8)&255u)==epoch) {
+            const uint32_t mbx=read32(control.mbx_base);
+            if((mbx>>31) && ((mbx>>8)&255u)==epoch) return;
         }
     }
-    write32(control.cancel,1);
-    control.exit_code=2;
+    write32(control.disp_cancel_reg,2);
 }

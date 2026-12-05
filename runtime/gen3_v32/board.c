@@ -1,0 +1,225 @@
+#include "board.h"
+
+#include <string.h>
+
+static uint32_t word(const uint8_t *b)
+{
+    return b[0] | (uint32_t)b[1]<<8 | (uint32_t)b[2]<<16 | (uint32_t)b[3]<<24;
+}
+static uint32_t rd(const struct g44_board *b,unsigned r) { return b->io.read(b->io.opaque,r); }
+static void wr(const struct g44_board *b,unsigned r,uint32_t v) { b->io.write(b->io.opaque,r,v); }
+static void pause_io(const struct g44_board *b) { if(b->io.pause) b->io.pause(b->io.opaque); }
+static unsigned bank_word(unsigned bank) { return bank==0?10u:5u; }
+static int ready(const struct g44_board *b)
+{
+    return (rd(b,G44_STATUS)&(G44_IDLE|G44_RUNNING|G44_ALL_B))==(G44_IDLE|G44_ALL_B);
+}
+
+int g44_open(struct g44_board *b,const struct g44_io *io,const struct g44_span regions[G44_REGIONS],
+             uint32_t hidden,uint32_t max_ctx,uint32_t timeout,uint32_t polls,uint32_t token)
+{
+    if(!b || !io || !io->read || !io->write || !io->stage || !polls ||
+       (hidden!=1024 && hidden!=2048) || !max_ctx || max_ctx>32768u || token>=G3_VOCAB)
+        return -1;
+    memset(b,0,sizeof(*b));
+    b->io=*io;
+    if(rd(b,G44_MAGIC)!=G3_MAGIC || rd(b,G44_VERSION)!=G44_ABI ||
+       (rd(b,G44_CAPS)&63u)!=63u || !ready(b))
+        return -1;
+    static const unsigned align[G44_REGIONS]={4096,64,64,4096,4096,4096,4096,64};
+    for(unsigned i=0;i<G44_REGIONS;i++){
+        const uint64_t start=regions[i].addr, length=regions[i].size;
+        if(i==G44_FP16 && !start && !length) continue;
+        if(!start || !length || start%align[i] || start>UINT64_MAX-length) return -1;
+        for(unsigned j=0;j<i;j++){
+            if(start<regions[j].addr+regions[j].size && regions[j].addr<start+length)
+                return -1;
+        }
+    }
+    if(regions[G44_STATE0].size<(uint64_t)18*(1048576+73728) ||
+       regions[G44_STATE1].size!=regions[G44_STATE0].size ||
+       regions[G44_KV0].size<(uint64_t)6*1088*max_ctx ||
+       regions[G44_KV1].size!=regions[G44_KV0].size)
+        return -1;
+    memcpy(b->regions,regions,sizeof(b->regions));
+    b->caps=rd(b,G44_CAPS);
+    b->timeout_cycles=timeout;
+    b->poll_limit=polls;
+    b->max_ctx=max_ctx;
+    b->hidden_dim=hidden;
+    b->kv_layers=6;
+    b->next=token;
+    b->epoch=(uint16_t)rd(b,G44_EPOCH);
+    return 0;
+}
+
+int g44_parse(struct g3_program *p,uint8_t *raw,size_t len,uint32_t caps)
+{
+    if(!raw || len<64) return -1;
+    /* v3.2 preserves the wire layout, including legal minor=1 headers. */
+    const uint8_t minor=raw[4];
+    if(minor!=1 && minor!=2) return -1;
+    raw[4]=1;
+    const int result=g3_parse(p,raw,len,caps);
+    raw[4]=minor;
+    if(result) return result;
+    /* Section 7 overrides zero bases only. The board kit owns all base words. */
+    for(unsigned addr=40;addr<64;addr+=4) if(word(raw+addr)) return -1;
+    return 0;
+}
+
+int g44_load_tcm(struct g44_board *b,const uint8_t *image,size_t size)
+{
+    if(!b || b->poisoned || !image || size>16384 || size%4 || !ready(b)) return -1;
+    for(size_t i=0;i<size;i+=4) wr(b,G44_TCM+(unsigned)i,word(image+i));
+    return 0;
+}
+
+static int cancel(struct g44_board *b)
+{
+    const uint32_t mask=G44_RUNNING|G44_IDLE|G44_ALL_B;
+    const uint32_t drained=G44_IDLE|G44_ALL_B;
+    if((rd(b,G44_STATUS)&mask)==drained) return -1;
+    wr(b,G44_CTRL,G44_CANCEL);
+    for(uint32_t i=0;i<b->poll_limit;i++){
+        const uint32_t status=rd(b,G44_STATUS);
+        if((status&mask)==drained) return -1;
+        pause_io(b);
+    }
+    b->poisoned=1;
+    return -1;
+}
+
+static void write_addr(const struct g44_board *b,unsigned reg,uint64_t addr)
+{
+    wr(b,reg,(uint32_t)addr);
+    wr(b,reg+4,(uint32_t)(addr>>32));
+}
+
+static void inject(const struct g44_board *b)
+{
+    const unsigned bank=b->bank;
+    const unsigned order[G44_REGIONS]={G44_W4,G44_META,G44_AUX,
+        G44_STATE0+bank,G44_STATE0+(bank^1u),G44_KV0+bank,G44_KV0+(bank^1u),G44_FP16};
+    for(unsigned i=0;i<G44_REGIONS;i++) write_addr(b,G44_BASE+8*i,b->regions[order[i]].addr);
+}
+
+static int mailbox(struct g44_board *b,unsigned m,unsigned prefix,int head,struct g44_mail *out)
+{
+    const unsigned expect=(unsigned)b->epoch&255u;
+    const unsigned valid=(1u<<m)-1u;
+    for(uint32_t i=0;i<b->poll_limit;i++){
+        const uint32_t status=rd(b,G44_STATUS);
+        if((status&G44_FAULT) || rd(b,G44_ERROR)) return cancel(b);
+        if((status&(G44_RUNNING|G44_DONE|G44_ALL_B))==(G44_DONE|G44_ALL_B)){
+            const uint32_t header=rd(b,G44_MBX);
+            if((status>>8&255u)!=expect || (status>>16&255u)!=prefix) return cancel(b);
+            if(head && (!(header&G44_MAIL_READY) || (header>>8&255u)!=expect ||
+                        (header>>16&15u)!=prefix || (header&255u)!=valid)) return cancel(b);
+            memset(out,0,sizeof(*out));
+            out->header=header;
+            const uint32_t lo=rd(b,G44_CYCLES);
+            const uint32_t hi=rd(b,G44_CYCLES+4);
+            out->cycles=lo | (uint64_t)hi<<32;
+            if(head) for(unsigned j=0;j<4;j++){
+                const unsigned base=G44_SLOTS+j*16;
+                out->slot[j]=(struct g44_slot){rd(b,base),rd(b,base+4),rd(b,base+8),rd(b,base+12)};
+            }
+            if(header&G44_MAIL_TOP16) for(unsigned j=0;j<16;j++){
+                out->top_ids[j]=rd(b,G44_TOP_IDS+4*j);
+                out->top_scores[j]=rd(b,G44_TOP_SCORES+4*j);
+            }
+            for(unsigned j=0;j<6;j++) for(unsigned k=0;k<4;k++)
+                out->counters[j][k]=rd(b,G44_COUNTERS+16*j+4*k);
+            if(rd(b,G44_STATUS)!=status || rd(b,G44_MBX)!=header)
+                return cancel(b);
+            return 0;
+        }
+        pause_io(b);
+    }
+    return cancel(b);
+}
+
+int g44_case(struct g44_board *b,struct g3_program *p,const uint32_t *input,
+             unsigned prefix,unsigned head,struct g44_mail *out)
+{
+    if(!b || !p || !out || !input || b->poisoned || !ready(b) ||
+       !p->m || p->m>4 || prefix>p->m ||
+       p->m>b->max_ctx || b->position>b->max_ctx-p->m ||
+       ((p->flags&2u) && !b->regions[G44_FP16].addr))
+        return -1;
+    if(g3_patch(p,b->position+1,prefix,b->position==0)) return -1;
+    if(b->io.stage(b->io.opaque,input,p->m,b->position,prefix?b->bank:2u)) return -1;
+    if(g44_load_tcm(b,p->bytes,p->size)) return -1;
+    b->epoch++;
+    inject(b);
+    wr(b,G44_EPOCH,b->epoch|prefix<<16|p->m<<20|((1u<<p->m)-1u)<<24|
+                  ((p->flags&2u)?1u<<28:0)|((p->flags&1u)?1u<<29:0)|
+                  (!b->position?1u<<30:0));
+    wr(b,G44_SEQ,b->position);
+    wr(b,G44_CONTEXT,b->position);
+    wr(b,G44_BANK,bank_word(b->bank));
+    wr(b,G44_TIMEOUT,b->timeout_cycles);
+    wr(b,G44_CTRL,G44_START);
+    return mailbox(b,p->m,prefix,(int)head,out);
+}
+
+static int publish(struct g44_board *b,unsigned prefix,const struct g44_mail *m)
+{
+    const unsigned epoch=(unsigned)b->epoch&255u;
+    const uint32_t status=rd(b,G44_STATUS);
+    const uint32_t expected=G44_DONE|G44_ALL_B;
+    if(!prefix || (status&(expected|G44_RUNNING|G44_FAULT))!=expected ||
+       (status>>8&255u)!=epoch || (status>>16&255u)!=prefix ||
+       !(m->header&G44_MAIL_READY) || rd(b,G44_MBX)!=m->header ||
+       rd(b,G44_BANK)!=bank_word(b->bank) || rd(b,G44_ERROR)) return cancel(b);
+    wr(b,G44_CTRL,G44_SWAP);
+    if(rd(b,G44_BANK)!=bank_word(b->bank^1u) || rd(b,G44_ERROR)) {
+        /* Publication is now ambiguous: require a fresh session. */
+        b->poisoned=1;
+        return -1;
+    }
+    b->bank^=1u;
+    b->position+=prefix;
+    return 0;
+}
+
+static uint32_t selected(const struct g3_program *p,const struct g44_mail *m,unsigned i)
+{
+    return p->flags&2u ? m->slot[i].fp16 : m->slot[i].token;
+}
+
+int g44_step(struct g44_board *b,struct g3_program *p,const uint32_t *draft,unsigned count,
+             uint32_t out[4],unsigned *delivered,struct g44_mail *mail)
+{
+    uint32_t input[4];
+    unsigned prefix=1;
+    if(delivered) *delivered=0;
+    if(!b || !p || !out || !delivered || !mail || count>=4 || p->m!=count+1 ||
+       (count&&!draft)) return -1;
+    input[0]=b->next;
+    for(unsigned i=0;i<count;i++){
+        if(draft[i]>=G3_VOCAB) return -1;
+        input[i+1]=draft[i];
+    }
+    if(g44_case(b,p,input,count?0:1,1,mail)) return -1;
+    if(p->flags&2u && !(mail->header&G44_MAIL_TOP16)) return cancel(b);
+    struct g44_mail committed=*mail;
+    if(count){
+        while(prefix<=count && selected(p,mail,prefix-1)==input[prefix]) prefix++;
+        if(selected(p,mail,prefix-1)>=G3_VOCAB ||
+           g44_case(b,p,input,prefix,1,&committed)) return -1;
+        for(unsigned i=0;i<prefix;i++) if(selected(p,&committed,i)!=selected(p,mail,i))
+            return cancel(b);
+    }
+    const uint32_t token=selected(p,&committed,prefix-1);
+    if((p->flags&2u) && !(committed.header&G44_MAIL_TOP16)) return cancel(b);
+    if(token>=G3_VOCAB) return cancel(b);
+    if(publish(b,prefix,&committed)) return -1;
+    for(unsigned i=1;i<prefix;i++) out[i-1]=input[i];
+    out[prefix-1]=token;
+    b->next=token;
+    *delivered=prefix;
+    *mail=committed;
+    return 0;
+}

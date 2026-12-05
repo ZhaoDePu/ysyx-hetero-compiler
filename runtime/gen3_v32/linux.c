@@ -1,0 +1,466 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "board.h"
+#include "../include/valence_cbuf_uapi.h"
+#include "../../tools/c25/scalemac.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define BOARD_BASE UINT64_C(0xa0000000)
+#define STATE_MIN UINT64_C(20201472)
+#define KV_RECORD 1088u
+
+struct mapping { int fd; uint64_t address; size_t size; void *mem; };
+struct linux_io {
+    struct mapping control,pool,bond;
+    int cached;
+    unsigned raw_input;
+    uint64_t offset[G44_REGIONS],size[G44_REGIONS];
+    unsigned head_w,head_meta,hidden,max_ctx;
+    const char *input_file;
+};
+struct options {
+    const char *uio,*bond,*pool,*program,*tcm,*w4,*meta,*aux,*fp16,*drafts,*input;
+    uint32_t token,steps,cap_probe,reset_counters,timeout_cycles,poll_limit;
+    double mhz;
+};
+
+static volatile sig_atomic_t interrupted;
+
+static void stop(int sig)
+{
+    (void)sig;
+    interrupted=1;
+}
+
+static uint32_t le32(const uint8_t *p)
+{
+    return p[0] | (uint32_t)p[1]<<8 | (uint32_t)p[2]<<16 | (uint32_t)p[3]<<24;
+}
+static uint32_t read_reg(void *ctx,unsigned r)
+{
+    struct linux_io *b=ctx;
+    const volatile uint32_t *base=b->control.mem;
+    uint32_t v=base[r/4];
+    __sync_synchronize();
+    return r==G44_STATUS && interrupted ? v|G44_FAULT : v;
+}
+static void write_reg(void *ctx,unsigned r,uint32_t value)
+{
+    struct linux_io *b=ctx;
+    volatile uint32_t *base=b->control.mem;
+    __sync_synchronize();
+    base[r/4]=value;
+    __sync_synchronize();
+}
+static void wait_poll(void *unused)
+{
+    const struct timespec delta={0,50000};
+    (void)unused;
+    nanosleep(&delta,NULL);
+}
+
+static int sync_pool(const struct linux_io *b,uint64_t off,uint64_t len,int cpu)
+{
+    if(!len) return 0;
+    if(!b->cached){ __sync_synchronize(); return 0; }
+    struct valence_cbuf_sync range={off,len,0,0};
+    const unsigned long op=cpu?VALENCE_CBUF_IOC_SYNC_FOR_CPU:VALENCE_CBUF_IOC_SYNC_FOR_DEVICE;
+    return ioctl(b->pool.fd,op,&range);
+}
+static int number(const char *s,uint64_t *value)
+{
+    char *end;
+    errno=0;
+    if(!s || *s=='-') return -1;
+    const unsigned long long v=strtoull(s,&end,0);
+    if(errno || end==s || *end) return -1;
+    *value=v;
+    return 0;
+}
+static int map_info(const char *path,const char *item,uint64_t *value)
+{
+    const char *name=strrchr(path,'/');
+    char file[128],line[64];
+    if(!name || strncmp(name+1,"uio",3) || !name[4] ||
+       strspn(name+4,"0123456789")!=strlen(name+4) ||
+       snprintf(file,sizeof(file),"/sys/class/uio/%s/maps/map0/%s",name+1,item)>=(int)sizeof(file))
+        return -1;
+    FILE *f=fopen(file,"r");
+    if(!f) return -1;
+    const char *ok=fgets(line,sizeof(line),f);
+    const int close_ok=fclose(f);
+    if(!ok || close_ok) return -1;
+    line[strcspn(line,"\r\n")]=0;
+    return number(line,value);
+}
+static int open_map(struct mapping *m,const char *path,int cbuf)
+{
+    uint64_t span=0;
+    m->fd=open(path,O_RDWR|O_SYNC|O_CLOEXEC);
+    if(m->fd<0 || flock(m->fd,LOCK_EX|LOCK_NB)) return -1;
+    if(cbuf){
+        struct valence_cbuf_info q={0};
+        if(ioctl(m->fd,VALENCE_CBUF_IOC_GET_INFO,&q) ||
+           q.abi_version!=VALENCE_CBUF_ABI_VER || q.cacheline_bytes!=64)
+            return -1;
+        m->address=q.phys_base;
+        span=q.pool_size;
+    } else {
+        uint64_t offset;
+        if(map_info(path,"addr",&m->address) || map_info(path,"size",&span) ||
+           map_info(path,"offset",&offset) || offset)
+            return -1;
+    }
+    if(!span || span>SIZE_MAX || !m->address || m->address>UINT64_MAX-span) return -1;
+    m->size=(size_t)span;
+    m->mem=mmap(NULL,m->size,PROT_READ|PROT_WRITE,MAP_SHARED,m->fd,0);
+    return m->mem==MAP_FAILED?-1:0;
+}
+static void close_map(struct mapping *m)
+{
+    if(m->mem!=MAP_FAILED && m->mem) munmap(m->mem,m->size);
+    if(m->fd>=0) close(m->fd);
+}
+
+static uint32_t embedding(const struct linux_io *b,uint32_t token,unsigned index)
+{
+    const uint8_t *pool=b->pool.mem;
+    const unsigned groups=b->hidden/64, group=index/64, lane=token%16, k=index%64;
+    const uint64_t block=(uint64_t)(token/16)*groups+group;
+    const uint8_t *weights=pool+b->offset[G44_W4]+b->head_w+512*block;
+    const uint8_t *meta=pool+b->offset[G44_META]+b->head_meta+40*block;
+    const int code=(weights[(k/4)*32+2*lane+(k%4)/2]>>(4*(k&1)))&15;
+    const int zp=(meta[32+lane/2]>>(4*(lane&1)))&15;
+    const half_scale scale=half_decode(meta[2*lane]|(unsigned)meta[2*lane+1]<<8);
+    const int64_t acc=scale_term(code-zp,(half_scale){16384,0},scale,0);
+    const float f=(float)(acc<INT32_MIN?INT32_MIN:acc>INT32_MAX?INT32_MAX:(int32_t)acc)*0x1p-16f;
+    uint32_t result;
+    memcpy(&result,&f,sizeof(result));
+    return result;
+}
+static int stage(void *ctx,const uint32_t *tokens,unsigned m,unsigned position,unsigned commit_bank)
+{
+    struct linux_io *b=ctx;
+    volatile uint32_t *bond=b->bond.mem;
+    if(interrupted || !bond || bond==MAP_FAILED || 16384u+4u*m*b->hidden>b->bond.size) return -1;
+    if(b->raw_input) {
+        uint8_t raw[8192];
+        FILE *f=fopen(b->input_file,"rb");
+        size_t bytes=4u*b->hidden;
+        if(!f || m!=1) { if(f) fclose(f); return -1; }
+        const int ok=fread(raw,1,bytes,f)==bytes && fgetc(f)==EOF && !ferror(f);
+        const int closed=fclose(f);
+        if(!ok || closed) return -1;
+        for(unsigned k=0;k<b->hidden;k++) bond[4096+k]=le32(raw+k*4);
+    } else {
+        for(unsigned lane=0;lane<m;lane++){
+            if(tokens[lane]>=G3_VOCAB) return -1;
+            for(unsigned k=0;k<b->hidden;k++) bond[4096+lane*b->hidden+k]=embedding(b,tokens[lane],k);
+        }
+    }
+    __sync_synchronize();
+    /* Committed GQA writes only current KV records. Preserve prior rows when
+     * flipping banks, including rows written by the preceding hardware job. */
+    if(commit_bank<2 && position) {
+        uint8_t *pool=b->pool.mem;
+        const uint64_t bytes=(uint64_t)position*KV_RECORD;
+        for(unsigned layer=0;layer<6;layer++){
+            const uint64_t bias=(uint64_t)layer*b->max_ctx*KV_RECORD;
+            const uint64_t from=b->offset[G44_KV0+commit_bank]+bias;
+            const uint64_t to=b->offset[G44_KV0+(commit_bank^1u)]+bias;
+            if(sync_pool(b,from,bytes,1)) return -1;
+            memcpy(pool+to,pool+from,(size_t)bytes);
+            if(sync_pool(b,to,bytes,0)) return -1;
+        }
+    }
+    return 0;
+}
+
+static int read_file(const char *file,uint8_t *buffer,size_t cap,size_t *length)
+{
+    FILE *f=fopen(file,"rb");
+    if(!f) return -1;
+    /* Exact-capacity images are legal. A single extra byte is rejected. */
+    *length=fread(buffer,1,cap,f);
+    const int bad=fgetc(f)!=EOF || ferror(f);
+    const int closed=fclose(f);
+    return bad||closed?-1:0;
+}
+static int file_size(const char *name,uint64_t *result)
+{
+    struct stat st;
+    if(!name || stat(name,&st) || !S_ISREG(st.st_mode) || st.st_size<=0) return -1;
+    *result=(uint64_t)st.st_size;
+    return 0;
+}
+static int load_pool(struct linux_io *b,const char *name,unsigned i)
+{
+    size_t n;
+    uint8_t *ddr=b->pool.mem;
+    if(read_file(name,ddr+b->offset[i],(size_t)b->size[i],&n) || n!=b->size[i]) return -1;
+    return sync_pool(b,b->offset[i],b->size[i],0);
+}
+static int directory_valid(const uint8_t *aux,uint64_t bytes)
+{
+    if(bytes<1664 || le32(aux)!=0x58554133 || le32(aux+4)!=G44_ABI ||
+       le32(aux+8)!=24 || le32(aux+12)!=64) return -1;
+    const unsigned h=le32(aux+16), max_ctx=le32(aux+44);
+    const unsigned width=4*h;
+    if((h!=1024 && h!=2048) || le32(aux+20)!=(h==1024?3584u:6144u) ||
+       le32(aux+24)!=8 || le32(aux+28)!=2 || le32(aux+32)!=256 ||
+       le32(aux+36)!=16 || le32(aux+40)!=64 || !max_ctx || max_ctx>32768 ||
+       le32(aux+56) || le32(aux+60)) return -1;
+    unsigned dn=0,kv=0;
+    for(unsigned l=0;l<25;l++){
+        const uint8_t *row=aux+64*(l+1);
+        const unsigned type=le32(row),expected=l==24?2u:l%4==3?1u:0u;
+        if(type!=expected || le32(row+44)!=width) return -1;
+        const unsigned lens[6]={width,type<2?width:0,
+           type==0?98304u:type==1?1024u:0,type==0?64u:type==1?1024u:0,
+           type==0?64u:0,type==0?512u:0};
+        if(le32(row+40)!=lens[2]) return -1;
+        for(unsigned j=0;j<6;j++){
+            const uint32_t v=le32(row+4*(j+1));
+            if(!lens[j]) {if(v!=UINT32_MAX) return -1; continue;}
+            if(v%64 || v<1664 || v>bytes || lens[j]>bytes-v) return -1;
+        }
+        if(type==0){
+            const uint32_t off=dn++*(1048576u+73728u);
+            if(le32(row+28)!=off || le32(row+32)!=off+1048576 ||
+               le32(row+36)!=UINT32_MAX) return -1;
+        } else {
+            if(le32(row+28)!=UINT32_MAX || le32(row+32)!=UINT32_MAX ||
+               le32(row+36)!=(type==1?kv++*max_ctx*KV_RECORD:UINT32_MAX)) return -1;
+        }
+        for(unsigned j=12;j<16;j++) if(le32(row+4*j)) return -1;
+    }
+    return 0;
+}
+
+static int arrange(struct linux_io *b,const struct options *o,struct g44_span regions[G44_REGIONS])
+{
+    if(file_size(o->w4,&b->size[G44_W4]) || file_size(o->meta,&b->size[G44_META]) ||
+       file_size(o->aux,&b->size[G44_AUX]) || (o->fp16 && file_size(o->fp16,&b->size[G44_FP16])))
+        return -1;
+    uint8_t header[64];
+    FILE *f=fopen(o->aux,"rb");
+    if(!f) return -1;
+    const size_t n=fread(header,1,sizeof(header),f);
+    const int closed=fclose(f);
+    if(closed || n!=64 || le32(header)!=0x58554133 || le32(header+4)!=G44_ABI) return -1;
+    b->hidden=le32(header+16);
+    b->max_ctx=le32(header+44);
+    if((b->hidden!=1024 && b->hidden!=2048) || !b->max_ctx || b->max_ctx>32768u)
+        return -1;
+    if(o->fp16 && b->size[G44_FP16]!=(uint64_t)G3_VOCAB*b->hidden*2u) return -1;
+    const uint64_t state=(STATE_MIN+4095)&~UINT64_C(4095);
+    const uint64_t kv=((uint64_t)6*b->max_ctx*KV_RECORD+4095)&~UINT64_C(4095);
+    b->size[G44_STATE0]=b->size[G44_STATE1]=state;
+    b->size[G44_KV0]=b->size[G44_KV1]=kv;
+    uint64_t cursor=0;
+    for(unsigned i=0;i<G44_REGIONS;i++){
+        if(!b->size[i]) continue;
+        if(cursor>UINT64_MAX-4095) return -1;
+        cursor=(cursor+4095)&~UINT64_C(4095);
+        if(cursor>b->pool.size || b->size[i]>b->pool.size-cursor) return -1;
+        regions[i]=(struct g44_span){b->pool.address+cursor,b->size[i]};
+        b->offset[i]=cursor;
+        cursor+=b->size[i];
+    }
+    uint8_t *pool=b->pool.mem;
+    if(load_pool(b,o->w4,G44_W4) || load_pool(b,o->meta,G44_META) || load_pool(b,o->aux,G44_AUX) ||
+       directory_valid(pool+b->offset[G44_AUX],b->size[G44_AUX]) ||
+       (o->fp16 && load_pool(b,o->fp16,G44_FP16))) return -1;
+    for(unsigned i=G44_STATE0;i<=G44_KV1;i++){
+        memset(pool+b->offset[i],0,(size_t)b->size[i]);
+        if(sync_pool(b,b->offset[i],b->size[i],0)) return -1;
+    }
+    return 0;
+}
+
+static int validate_weights(struct linux_io *b,const struct g3_program *p)
+{
+    const uint32_t n=le32(p->bytes+12),table=le32(p->bytes+20);
+    int found=0;
+    for(unsigned i=0;i<n;i++){
+        const uint8_t *x=p->bytes+table+16*i;
+        const uint32_t w=le32(x),meta=le32(x+4),oc=le32(x+8),k=le32(x+12);
+        const uint64_t groups=(uint64_t)(oc/16)*(k/64);
+        if(w%4096 || meta%8 || !k || k%256 || !oc || oc%16 ||
+           (uint64_t)w+512*groups>b->size[G44_W4] ||
+           (uint64_t)meta+40*groups>b->size[G44_META]) return -1;
+        if(oc==G3_VOCAB && k==b->hidden){
+            b->head_w=w;
+            b->head_meta=meta;
+            found++;
+        }
+    }
+    return found==1?0:-1;
+}
+
+static void show(const struct g44_mail *m,double mhz)
+{
+    static const char *const units[6]={"HP0","HP1","HP3","HP3_WR","WSE_FIFO","ENGINE_BUSY"};
+    static const char *const labels[6][4]={
+        {"ar_wait_cyc","r_valid_cyc","r_backpressure_cyc","max_inflight"},
+        {"ar_wait_cyc","r_valid_cyc","r_backpressure_cyc","max_inflight"},
+        {"ar_wait_cyc","r_valid_cyc","r_backpressure_cyc","max_inflight"},
+        {"aw_cyc","w_valid_cyc","b_count","final_b_drain_cyc"},
+        {"reorder_hol_cyc","wgt_fifo_empty_cyc","wgt_fifo_full_cyc","hp3_dyn_rd_ar_count"},
+        {"tc_busy_cyc","dne_busy_cyc","vpu_gqa_busy_cyc","disp_stall_cyc"}};
+    printf("mbx_cycles=%" PRIu64 " mbx_latency_ms=%.6f mbx=0x%08" PRIx32 "\n",m->cycles,m->cycles/(mhz*1000),m->header);
+    for(unsigned i=0;i<4;i++)
+        if(m->header&(1u<<i))
+            printf("slot%u top1=%" PRIu32 " score=%" PRId32 " fp16=%" PRIu32 " flags=0x%08" PRIx32 "\n",
+                   i,m->slot[i].token,(int32_t)m->slot[i].score,m->slot[i].fp16,m->slot[i].flags);
+    if(m->header&G44_MAIL_TOP16) for(unsigned i=0;i<16;i++)
+        printf("top16[%u]=%" PRIu32 " score=%" PRId32 "\n",i,m->top_ids[i],(int32_t)m->top_scores[i]);
+    for(unsigned i=0;i<6;i++){
+        printf("%s",units[i]);
+        for(unsigned j=0;j<4;j++) printf(" %s=%" PRIu32,labels[i][j],m->counters[i][j]);
+        puts("");
+    }
+}
+
+static int args(int argc,char **argv,struct options *o)
+{
+    *o=(struct options){.uio="/dev/uio1",.pool=VALENCE_CBUF_DEV_PATH,.steps=1,.timeout_cycles=50000000,.poll_limit=40000,.mhz=166.665};
+    for(int i=1;i<argc;i++){
+        const char *k=argv[i];
+        if(!strcmp(k,"--probe")) {o->cap_probe=1;continue;}
+        if(!strcmp(k,"--reset-counters")) {o->reset_counters=1;continue;}
+        if(i+1>=argc) return -1;
+        const char *v=argv[++i];
+        const char **target=NULL;
+        if(!strcmp(k,"--uio")) target=&o->uio;
+        else if(!strcmp(k,"--bond-uio")) target=&o->bond;
+        else if(!strcmp(k,"--pool-uio") || !strcmp(k,"--cbuf")) target=&o->pool;
+        else if(!strcmp(k,"--program")) target=&o->program;
+        else if(!strcmp(k,"--tcm")) target=&o->tcm;
+        else if(!strcmp(k,"--w4")) target=&o->w4;
+        else if(!strcmp(k,"--meta")) target=&o->meta;
+        else if(!strcmp(k,"--aux")) target=&o->aux;
+        else if(!strcmp(k,"--two-stage-fp16")) target=&o->fp16;
+        else if(!strcmp(k,"--drafts")) target=&o->drafts;
+        else if(!strcmp(k,"--input")) target=&o->input;
+        if(target) {*target=v;continue;}
+        if(!strcmp(k,"--freq-mhz")){
+            char *end;
+            o->mhz=strtod(v,&end);
+            if(end==v || *end || !(o->mhz>=1 && o->mhz<=2000)) return -1;
+            continue;
+        }
+        uint64_t val;
+        if(number(v,&val) || val>UINT32_MAX) return -1;
+        if(!strcmp(k,"--token")) o->token=(uint32_t)val;
+        else if(!strcmp(k,"--steps")) o->steps=(uint32_t)val;
+        else if(!strcmp(k,"--timeout-cycles")) o->timeout_cycles=(uint32_t)val;
+        else if(!strcmp(k,"--poll-limit") && val) o->poll_limit=(uint32_t)val;
+        else return -1;
+    }
+    if(o->cap_probe) return 0;
+    return (!o->program || !o->tcm || !o->w4 || !o->meta || !o->aux || !o->bond ||
+            !o->steps || o->token>=G3_VOCAB || (o->input && (o->drafts || o->steps!=1)))?-1:0;
+}
+
+int main(int argc,char **argv)
+{
+    struct options o;
+    if(args(argc,argv,&o)){
+        fputs("usage: gen3-board --probe [--uio /dev/uio1]\n"
+              "       gen3-board --bond-uio DEVICE --program G3MC --tcm TCM --w4 W4 --meta META --aux AUX\n"
+              "       [--cbuf DEVICE | --pool-uio DEVICE] [--token ID --steps N] [--drafts FILE]\n"
+              "       [--two-stage-fp16 FILE] [--freq-mhz MHZ] [--reset-counters] [--input HIDDEN]\n",stderr);
+        return 2;
+    }
+    struct sigaction stopping={0};
+    stopping.sa_handler=stop;
+    sigemptyset(&stopping.sa_mask);
+    if(sigaction(SIGINT,&stopping,NULL) || sigaction(SIGTERM,&stopping,NULL)) return 2;
+    struct linux_io io={.control={.fd=-1},.pool={.fd=-1},.bond={.fd=-1},
+        .raw_input=(unsigned)(o.input!=NULL),.input_file=o.input,
+        .cached=strncmp(o.pool,"/dev/uio",8)!=0};
+    struct g44_board board;
+    struct g3_program program;
+    struct g44_span regions[G44_REGIONS]={{0,0}};
+    struct g44_io api={&io,read_reg,write_reg,wait_poll,stage};
+    uint8_t raw[16384],tcm[16384];
+    size_t bytes, tcm_size;
+    FILE *drafts=NULL;
+    int result=1;
+    if(open_map(&io.control,o.uio,0) || io.control.address!=BOARD_BASE || io.control.size<G44_CONTROL_BYTES ||
+       read_reg(&io,G44_MAGIC)!=G3_MAGIC || read_reg(&io,G44_VERSION)!=G44_ABI){
+        fputs("Gen3 v3.2 control UIO identity check failed\n",stderr);
+        goto out;
+    }
+    const uint32_t caps=read_reg(&io,G44_CAPS);
+    printf("MAGIC=0x%08x ABI=0x%08x CAP_FLAGS=0x%08" PRIx32 " BUILD=0x%08" PRIx32 "\n",
+           G3_MAGIC,G44_ABI,caps,read_reg(&io,G44_BUILD));
+    if(o.cap_probe) {result=0;goto out;}
+    if((read_reg(&io,G44_STATUS)&(G44_IDLE|G44_RUNNING|G44_ALL_B))!=(G44_IDLE|G44_ALL_B) ||
+       read_file(o.program,raw,sizeof(raw),&bytes) || g44_parse(&program,raw,bytes,caps) ||
+       (!!(program.flags&2u)!=!!o.fp16) || ((program.m>1)!=!!o.drafts) ||
+       read_file(o.tcm,tcm,sizeof(tcm),&tcm_size) || tcm_size!=sizeof(tcm) ||
+       le32(tcm+0x3b00)!=0x32424e47 || le32(tcm+0x3b04)!=BOARD_BASE ||
+       le32(tcm+0x3b08)!=BOARD_BASE+G44_CTRL || le32(tcm+0x3b0c)!=BOARD_BASE+G44_STATUS ||
+       le32(tcm+0x3b10)!=BOARD_BASE+G44_CTRL || le32(tcm+0x3b14)!=BOARD_BASE+G44_MBX ||
+       le32(tcm+0x3b18)!=G44_ABI) {
+        fputs("program, Binding, hardware capability or step mode mismatch\n",stderr);
+        goto out;
+    }
+    if(open_map(&io.pool,o.pool,io.cached) || open_map(&io.bond,o.bond,0) ||
+       io.bond.size<0x100000 || (io.bond.address<io.control.address+io.control.size &&
+        io.control.address<io.bond.address+io.bond.size) ||
+       (io.pool.address<io.control.address+io.control.size &&
+        io.control.address<io.pool.address+io.pool.size) ||
+       (io.bond.address<io.pool.address+io.pool.size && io.pool.address<io.bond.address+io.bond.size) ||
+       arrange(&io,&o,regions) || validate_weights(&io,&program) ||
+       g44_open(&board,&api,regions,io.hidden,io.max_ctx,o.timeout_cycles,o.poll_limit,o.token)) {
+        fputs("physical pool, Bond UIO, auxiliary directory or matrix span check failed\n",stderr);
+        goto out;
+    }
+    if(o.drafts && !(drafts=fopen(o.drafts,"r"))) goto out;
+    const uint32_t need=63u|((program.flags&1u)?1u<<11:0)|((program.flags&2u)?1u<<6:0)|
+                          ((program.flags&4u)?1u<<7:0);
+    /* Keep the loaded §9 binding in sync with the selected §5 image. */
+    for(unsigned i=0;i<4;i++){
+        tcm[0x3b1c+i]=(uint8_t)(need>>(8*i));
+        tcm[0x3b20+i]=(uint8_t)(o.timeout_cycles>>(8*i));
+    }
+    if(g44_load_tcm(&board,tcm,sizeof(tcm))) goto out;
+    if(o.reset_counters) write_reg(&io,G44_CTRL,G44_RESET);
+    for(uint32_t i=0;i<o.steps;i++){
+        uint32_t draft[3],tokens[4];
+        unsigned count=program.m-1, delivered;
+        struct g44_mail mail;
+        for(unsigned j=0;j<count;j++)
+            if(fscanf(drafts,"%" SCNu32,&draft[j])!=1 || draft[j]>=G3_VOCAB) goto out;
+        if(g44_step(&board,&program,draft,count,tokens,&delivered,&mail)){
+            fprintf(stderr,"decode failed at position %" PRIu32 ", status=0x%08" PRIx32
+                    " error=%" PRIu32 "\n",board.position,read_reg(&io,G44_STATUS),read_reg(&io,G44_ERROR));
+            goto out;
+        }
+        for(unsigned j=0;j<delivered;j++) printf("token_id=%" PRIu32 "\n",tokens[j]);
+        show(&mail,o.mhz);
+    }
+    result=0;
+out:
+    if(drafts) fclose(drafts);
+    close_map(&io.bond);
+    close_map(&io.pool);
+    close_map(&io.control);
+    return result;
+}

@@ -36,8 +36,6 @@ def simulate(combined,case):
         registers[caps]=0x7ff
     struct.pack_into("<18I",image,CONTROL,0x4e503331,16,magic,abi,caps,status,start,
                      cancel,epoch,mail,ack,1,2,4,8,0,0,0)
-    x=[0]*16
-    pc=ENTRY
     writes=[]
     polls=0
 
@@ -64,6 +62,18 @@ def simulate(combined,case):
             if addr==ack and (case!="ok" or polls<=3):
                 raise ValueError("ack before DMA drain")
 
+    steps=run_rv32e(load,store)
+    expected={"ok":(0,[start,ack]),"fault":(2,[start,cancel]),
+              "timeout":(2,[start,cancel]),"version":(1,[]),"capability":(1,[])}[case]
+    result=load(CONTROL+68),writes
+    if result!=expected or (case=="ok" and (load(CONTROL+60),load(CONTROL+64))!=(198,42)):
+        raise ValueError(f"NPC outcome {result} != {expected}")
+    return steps
+
+
+def run_rv32e(load,store):
+    x=[0]*16
+    pc=ENTRY
     def reg(i):
         if i>=16:
             raise ValueError("non-RV32E register")
@@ -72,11 +82,6 @@ def simulate(combined,case):
     for steps in range(4000):
         ins=load(pc)
         if ins==0x00100073:
-            expected={"ok":(0,[start,ack]),"fault":(2,[start,cancel]),
-                      "timeout":(2,[start,cancel]),"version":(1,[]),"capability":(1,[])}[case]
-            result=load(CONTROL+68),writes
-            if result!=expected or (case=="ok" and (load(CONTROL+60),load(CONTROL+64))!=(198,42)):
-                raise ValueError(f"NPC outcome {result} != {expected}")
             return steps+1
         op,rd,f,ra,rb=ins&127,ins>>7&31,ins>>12&7,ins>>15&31,ins>>20&31
         imm=sign(ins>>20,12)
@@ -92,9 +97,9 @@ def simulate(combined,case):
         elif op==0x33 and ins>>25==0:
             if f==6: val=reg(ra)|reg(rb)
             elif f==7: val=reg(ra)&reg(rb)
-        elif op==0x63 and f in (0,1,6):
+        elif op==0x63 and f in (0,1,5,6):
             a,b=reg(ra),reg(rb)
-            take={0:a==b,1:a!=b,6:a<b}[f]
+            take={0:a==b,1:a!=b,5:sign(a,32)>=sign(b,32),6:a<b}[f]
             d=(ins>>31<<12)|(ins>>7&1)<<11|(ins>>25&63)<<5|(ins>>8&15)<<1
             if take: nxt=pc+sign(d,13)
         elif op==0x6f:
