@@ -1,0 +1,351 @@
+/* Reuse the frozen C44 Linux transport and its private mapping helpers. */
+#define main c44_legacy_main
+#include "../gen3_v32/linux.c"
+#undef main
+
+#include "chat.h"
+
+struct chat_options {
+    struct options hw;
+    const char *tokenizer,*mode;
+    unsigned max_new;
+    int think,mock;
+};
+
+struct hardware {
+    struct linux_io io;
+    struct g44_board device;
+    struct g3_program program;
+    uint8_t image[G3_MAX_IMAGE];
+    uint32_t before[6][4];
+    uint64_t wall;
+    int attached;
+};
+
+static int drained(struct hardware *h)
+{
+    const uint32_t mask=G44_IDLE|G44_RUNNING|G44_ALL_B;
+    const uint32_t done=G44_IDLE|G44_ALL_B;
+    if((read_reg(&h->io,G44_STATUS)&mask)==done) return 0;
+    write_reg(&h->io,G44_CTRL,G44_CANCEL);
+    for(uint32_t n=0;n<h->device.poll_limit;n++){
+        if((read_reg(&h->io,G44_STATUS)&mask)==done) return 0;
+        wait_poll(NULL);
+    }
+    return -1;
+}
+
+static int hw_close(struct hardware *h)
+{
+    const int rc=h->attached?drained(h):0;
+    if(rc) fputs("Gen3 cancel/drain timed out. Board session must keep the overlay loaded.\n",stderr);
+    close_map(&h->io.bond);
+    close_map(&h->io.pool);
+    close_map(&h->io.control);
+    return rc;
+}
+
+static int span_overlap(const struct mapping *x,const struct mapping *y)
+{
+    return x->address<y->address+y->size && y->address<x->address+x->size;
+}
+
+static int hw_open(struct hardware *h,struct chat_backend *backend,const struct chat_options *o)
+{
+    const struct options *v=&o->hw;
+    struct linux_io *io=&h->io;
+    *io=(struct linux_io){.control={.fd=-1},.pool={.fd=-1},.bond={.fd=-1},.cached=1};
+    struct g44_span regions[G44_REGIONS]={{0,0}};
+    struct g44_io api={io,read_reg,write_reg,wait_poll,stage};
+    size_t bytes,tcm_size;
+    uint8_t tcm[G3_MAX_IMAGE];
+    if(open_map(&io->control,v->uio,0) || io->control.address!=BOARD_BASE ||
+       io->control.size<G44_CONTROL_BYTES || read_reg(io,G44_MAGIC)!=G3_MAGIC ||
+       read_reg(io,G44_VERSION)!=G44_ABI ||
+       (read_reg(io,G44_STATUS)&(G44_IDLE|G44_RUNNING|G44_ALL_B|G44_FAULT))!=(G44_IDLE|G44_ALL_B) ||
+       read_reg(io,G44_ERROR)){
+        fputs("Gen3 v3.2 control UIO identity or idle check failed\n",stderr);
+        return -1;
+    }
+    const uint32_t caps=read_reg(io,G44_CAPS);
+    if(read_file(v->program,h->image,sizeof(h->image),&bytes) ||
+       g44_parse(&h->program,h->image,bytes,caps) || h->program.m!=1 ||
+       h->program.flags!=(unsigned)!strcmp(o->mode,"dual") ||
+       read_file(v->tcm,tcm,sizeof(tcm),&tcm_size) || tcm_size!=sizeof(tcm) ||
+       le32(tcm+0x3b00)!=0x32424e47 || le32(tcm+0x3b04)!=BOARD_BASE ||
+       le32(tcm+0x3b08)!=BOARD_BASE+G44_CTRL || le32(tcm+0x3b0c)!=BOARD_BASE+G44_STATUS ||
+       le32(tcm+0x3b10)!=BOARD_BASE+G44_CTRL || le32(tcm+0x3b14)!=BOARD_BASE+G44_MBX ||
+       le32(tcm+0x3b18)!=G44_ABI || bytes>0x3280 || memcmp(tcm,h->image,bytes)){
+        fputs("Gen3 program, TCM binding, capability or plan mode mismatch\n",stderr);
+        return -1;
+    }
+    if(open_map(&io->pool,v->pool,1) || open_map(&io->bond,v->bond,0) ||
+       io->bond.size<0x100000 || span_overlap(&io->bond,&io->control) ||
+       span_overlap(&io->pool,&io->control) || span_overlap(&io->pool,&io->bond) ||
+       arrange(io,v,regions) || io->hidden!=1024 || validate_weights(io,&h->program) ||
+       g44_open(&h->device,&api,regions,io->hidden,io->max_ctx,v->timeout_cycles,v->poll_limit,0)){
+        fputs("Gen3 physical pool, Bond UIO or 0.8B model check failed\n",stderr);
+        return -1;
+    }
+    h->attached=1;
+    const uint32_t need=63u|((h->program.flags&1u)?1u<<11:0);
+    for(unsigned i=0;i<4;i++){
+        tcm[0x3b1c+i]=(uint8_t)(need>>(8*i));
+        tcm[0x3b20+i]=(uint8_t)(v->timeout_cycles>>(8*i));
+    }
+    if(g44_load_tcm(&h->device,tcm,sizeof(tcm))) return -1;
+    backend->limit=io->max_ctx<128?io->max_ctx:128;
+    for(unsigned i=0;i<G44_REGIONS;i++){
+        const uint64_t end=io->offset[i]+io->size[i];
+        if(end>backend->pool_bytes) backend->pool_bytes=end;
+    }
+    return 0;
+}
+
+static int hw_step(void *ctx,uint32_t token,uint32_t *next)
+{
+    struct hardware *h=ctx;
+    struct g44_mail m;
+    uint32_t out[4];
+    unsigned delivered=0;
+    h->device.next=token;
+    if(interrupted || g44_step(&h->device,&h->program,NULL,0,out,&delivered,&m) || delivered!=1){
+        fprintf(stderr,"Gen3 decode failed at SEQ_POS=%u STATUS=0x%08x ERROR=%u\n",
+                h->device.position,read_reg(&h->io,G44_STATUS),read_reg(&h->io,G44_ERROR));
+        return -1;
+    }
+    h->wall+=m.cycles;
+    *next=out[0];
+    return 0;
+}
+
+static int hw_reset(void *ctx)
+{
+    struct hardware *h=ctx;
+    struct linux_io *io=&h->io;
+    if(drained(h) || h->device.poisoned || read_reg(io,G44_ERROR)) return -1;
+    for(unsigned i=G44_STATE0;i<=G44_KV1;i++){
+        memset((uint8_t *)io->pool.mem+io->offset[i],0,(size_t)io->size[i]);
+        if(sync_pool(io,io->offset[i],io->size[i],0)) return -1;
+    }
+    write_reg(io,G44_SEQ,0);
+    write_reg(io,G44_CONTEXT,0);
+    h->device.position=0;
+    h->device.next=0;
+    return 0;
+}
+
+static int hw_begin(void *ctx,const uint8_t *s,size_t n,unsigned prefill)
+{
+    struct hardware *h=ctx;
+    (void)s;
+    (void)n;
+    (void)prefill;
+    if(interrupted || drained(h)) return -1;
+    for(unsigned i=0;i<6;i++) for(unsigned j=0;j<4;j++)
+        h->before[i][j]=read_reg(&h->io,G44_COUNTERS+16*i+4*j);
+    h->wall=0;
+    return 0;
+}
+
+static void hw_measure(void *ctx,struct chat_stats *s)
+{
+    struct hardware *h=ctx;
+    s->wall=h->wall;
+    s->error=read_reg(&h->io,G44_ERROR);
+    /* HP max-in-flight registers are reset-domain high-water marks. The FPGA
+     * counter-clear command does not reset them. The other 21 are counters. */
+    for(unsigned i=0;i<6;i++) for(unsigned j=0;j<4;j++){
+        const uint32_t value=read_reg(&h->io,G44_COUNTERS+16*i+4*j);
+        s->counters[i][j]=i<3 && j==3?value:value-h->before[i][j];
+    }
+    /* The write-side ABI has no WREADY event count or byte enables.
+     * Report 128-bit read transfers plus a write-valid upper bound. */
+    s->dma_bytes=16*(uint64_t)s->counters[3][1];
+    for(unsigned i=0;i<3;i++){
+        const uint32_t valid=s->counters[i][1],stall=s->counters[i][2];
+        if(stall<=valid) s->dma_bytes+=16*(uint64_t)(valid-stall);
+    }
+}
+
+struct mock {
+    const struct chat_bpe *bpe;
+    struct chat_stats stats;
+    uint32_t answer[64];
+    unsigned prefill,used,count;
+};
+
+static int mock_begin(void *ctx,const uint8_t *s,size_t n,unsigned prefill)
+{
+    struct mock *m=ctx;
+    memset(&m->stats,0,sizeof(m->stats));
+    m->prefill=prefill;
+    m->used=0;
+    int utf=0;
+    for(size_t i=0;i<n;i++) if(s[i]>=128) utf=1;
+    const char *answer=utf?"你好！这是 Gen3 离线自检。":"Hello! This is a Gen3 offline check.";
+    size_t count;
+    if(chat_bpe_encode(m->bpe,(const uint8_t *)answer,strlen(answer),0,m->answer,64,&count)) return -1;
+    m->count=(unsigned)count;
+    return 0;
+}
+
+static int mock_step(void *ctx,uint32_t token,uint32_t *next)
+{
+    struct mock *m=ctx;
+    (void)token;
+    *next=CHAT_IM_END;
+    if(m->prefill) m->prefill--;
+    if(!m->prefill && m->used<m->count) *next=m->answer[m->used++];
+    m->stats.wall+=6536461;
+    m->stats.counters[5][0]+=2319330;
+    m->stats.counters[5][1]+=317186;
+    m->stats.counters[5][2]+=162800;
+    m->stats.counters[4][0]+=135000;
+    m->stats.counters[0][3]=16;
+    m->stats.counters[1][3]=16;
+    m->stats.counters[2][3]=16;
+    m->stats.counters[3][2]+=2400;
+    m->stats.dma_bytes+=448565744;
+    return 0;
+}
+
+static int mock_reset(void *ctx)
+{
+    struct mock *m=ctx;
+    m->used=m->count=m->prefill=0;
+    return 0;
+}
+
+static void mock_measure(void *ctx,struct chat_stats *stats)
+{
+    *stats=((struct mock *)ctx)->stats;
+}
+
+#ifdef CHAT_TEST_BACKEND
+/* Test builds only. Send each input to an external register-level simulator. */
+struct oracle { FILE *query,*reply; };
+static int oracle_begin(void *c,const uint8_t *p,size_t n,unsigned k)
+{ (void)c;(void)p;(void)n;(void)k;return 0; }
+static int oracle_step(void *c,uint32_t id,uint32_t *next)
+{
+    struct oracle *o=c;
+    return fprintf(o->query,"S %u\n",id)<0 || fflush(o->query) ||
+           fscanf(o->reply,"%" SCNu32,next)!=1 ? -1:0;
+}
+static int oracle_reset(void *c)
+{
+    struct oracle *o=c;
+    unsigned ok;
+    return fputs("R\n",o->query)==EOF || fflush(o->query) ||
+           fscanf(o->reply,"%u",&ok)!=1 || ok!=1 ? -1:0;
+}
+static void oracle_measure(void *c,struct chat_stats *s) { (void)c;(void)s; }
+#endif
+
+static int chat_args(int argc,char **argv,struct chat_options *o)
+{
+    *o=(struct chat_options){.hw={.uio="/dev/uio6",.bond="/dev/uio1",.pool=VALENCE_CBUF_DEV_PATH,
+        .timeout_cycles=50000000,.poll_limit=40000},.mode="single",.max_new=64};
+    for(int i=1;i<argc;i++){
+        const char *arg=argv[i];
+        if(!strcmp(arg,"--mock")){ o->mock=1;continue; }
+        if(i+1==argc) return -1;
+        const char *v=argv[++i];
+        if(!strcmp(arg,"--uio")) o->hw.uio=v;
+        else if(!strcmp(arg,"--bond-uio")) o->hw.bond=v;
+        else if(!strcmp(arg,"--cbuf")) o->hw.pool=v;
+        else if(!strcmp(arg,"--program")) o->hw.program=v;
+        else if(!strcmp(arg,"--tcm")) o->hw.tcm=v;
+        else if(!strcmp(arg,"--w4")) o->hw.w4=v;
+        else if(!strcmp(arg,"--meta")) o->hw.meta=v;
+        else if(!strcmp(arg,"--aux")) o->hw.aux=v;
+        else if(!strcmp(arg,"--tokenizer")) o->tokenizer=v;
+        else if(!strcmp(arg,"--plan-mode") && (!strcmp(v,"single") || !strcmp(v,"dual"))) o->mode=v;
+        else if(!strcmp(arg,"--think") && (!strcmp(v,"on") || !strcmp(v,"off"))) o->think=!strcmp(v,"on");
+        else if(!strcmp(arg,"--mode") && !strcmp(v,"chat")) continue;
+        else if(!strcmp(arg,"--max-new-tokens")){
+            uint64_t n;
+            if(number(v,&n) || !n || n>128) return -1;
+            o->max_new=(unsigned)n;
+        }else return -1;
+    }
+    return !o->mock && (!o->hw.program || !o->hw.tcm || !o->hw.w4 || !o->hw.meta || !o->hw.aux)?-1:0;
+}
+
+static int default_tokenizer(char *path,size_t cap)
+{
+    const char *directory=getenv("GEN3_CHAT_DIR");
+    char exe[4096];
+    const char *path_format="%s/0.8B/tokenizer-qwen35.bin";
+    if(!directory || !*directory){
+        const ssize_t n=readlink("/proc/self/exe",exe,sizeof(exe)-1);
+        if(n<=0 || (size_t)n>=sizeof(exe)-1) return -1;
+        exe[n]=0;
+        char *slash=strrchr(exe,'/');
+        if(!slash) return -1;
+        *slash=0;
+        directory=exe;
+        path_format="%s/../0.8B/tokenizer-qwen35.bin";
+    }
+    const int n=snprintf(path,cap,path_format,directory);
+    return n<0 || (size_t)n>=cap ? -1:0;
+}
+
+static void usage(FILE *out)
+{
+    fputs("gen3-chat --mode chat [--plan-mode single|dual] [--think off|on] [--max-new-tokens N]\n"
+          "          [--mock] [--tokenizer FILE] [--uio DEVICE --bond-uio DEVICE --cbuf DEVICE]\n"
+          "          --program G3MC --tcm TCM --w4 W4 --meta SCALE_ZP --aux AUX\n"
+          "          Start with --mock to run without a board.\n",out);
+}
+
+int main(int argc,char **argv)
+{
+    struct chat_options o;
+    if(argc==2 && !strcmp(argv[1],"--help")){ usage(stdout);return 0; }
+    if(chat_args(argc,argv,&o)){ usage(stderr);return 2; }
+    char path[4128];
+    if(!o.tokenizer){
+        if(default_tokenizer(path,sizeof(path))) return 2;
+        o.tokenizer=path;
+    }
+    struct chat_bpe bpe;
+    if(chat_bpe_open(&bpe,o.tokenizer)){
+        fprintf(stderr,"Cannot load Qwen3.5 tokenizer: %s\n",o.tokenizer);
+        return 2;
+    }
+    struct sigaction stopping={0};
+    stopping.sa_handler=stop;
+    sigemptyset(&stopping.sa_mask);
+    if(setvbuf(stdout,NULL,_IONBF,0) || signal(SIGPIPE,SIG_IGN)==SIG_ERR ||
+       sigaction(SIGINT,&stopping,NULL) || sigaction(SIGTERM,&stopping,NULL)){
+        chat_bpe_close(&bpe);
+        return 2;
+    }
+    struct hardware h={0};
+    struct mock m={.bpe=&bpe};
+    struct chat_backend api={0};
+    int rc;
+#ifdef CHAT_TEST_BACKEND
+    const char *q=getenv("CHAT_ORACLE_QUERY"),*r=getenv("CHAT_ORACLE_REPLY");
+    if(q && r){
+        struct oracle oracle={fdopen(atoi(q),"w"),fdopen(atoi(r),"r")};
+        api=(struct chat_backend){&oracle,oracle_step,oracle_reset,oracle_begin,oracle_measure,0,128};
+        rc=!oracle.query || !oracle.reply ? -1:chat_session(&bpe,&api,stdin,stdout,o.max_new,o.think,o.mode);
+        if(oracle.query) fclose(oracle.query);
+        if(oracle.reply) fclose(oracle.reply);
+    }else
+#endif
+    if(o.mock){
+        api=(struct chat_backend){&m,mock_step,mock_reset,mock_begin,mock_measure,460414976,128};
+        rc=chat_session(&bpe,&api,stdin,stdout,o.max_new,o.think,o.mode);
+    }else{
+        api=(struct chat_backend){&h,hw_step,hw_reset,hw_begin,hw_measure,0,0};
+        rc=hw_open(&h,&api,&o);
+        if(!rc) rc=chat_session(&bpe,&api,stdin,stdout,o.max_new,o.think,o.mode);
+        if(hw_close(&h)) rc=-1;
+    }
+    chat_bpe_close(&bpe);
+    return rc?1:0;
+}
