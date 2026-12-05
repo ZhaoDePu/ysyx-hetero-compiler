@@ -3,7 +3,7 @@ import struct
 import unittest
 
 from tools.c43.abi import compile_program, unpack_program
-from tools.c44.aux import make, validate, AUX_MAGIC, DN_BYTES, CONV_BYTES
+from tools.c44.aux_dir import make, validate, AUX_MAGIC, DN_BYTES, CONV_BYTES
 from tools.c44.binding import compose
 from tools.c44.fixtures import layer_program
 from test_c42_gen3 import example_manifest

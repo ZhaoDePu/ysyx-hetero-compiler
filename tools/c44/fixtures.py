@@ -8,7 +8,7 @@ import struct
 import numpy as np
 
 from tools.c43.abi import HEADER, HNAME, MAGIC, TENSOR, WIRE, unpack_program
-from tools.c44.aux import KV_RECORD
+from tools.c44.aux_dir import KV_RECORD
 
 
 def layer_program(data, layer, pos):

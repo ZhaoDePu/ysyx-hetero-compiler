@@ -20,7 +20,7 @@ from tools.c42.bench import greedy
 from tools.c42.replay import WImage
 from tools.c43.abi import unpack_program
 from tools.c43.mtp import Program
-from tools.c44.aux import AUX_HEAD, ENTRY
+from tools.c44.aux_dir import AUX_HEAD, ENTRY
 
 P=ct.c_void_p
 U=ct.c_uint32
