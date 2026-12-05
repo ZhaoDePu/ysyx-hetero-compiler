@@ -90,9 +90,64 @@ def build(source,out):
     return metadata
 
 
+def verify(source, out):
+    """Walk half-panels in native order and independently verify unpacked streams."""
+    old=json.loads(source.with_suffix(".json").read_bytes())
+    new=json.loads((out/"wimage.json").read_bytes())
+    if (old["sha256"]!=new["native_source_sha256"] or digest(source)!=old["sha256"]
+        or set(old["matrices"])!=set(new["matrices"]) or set(old["extras"])!=set(new["aux"])):
+        raise ValueError("native image identity or symbol set differs")
+    paths=[out/name for name in ("w4.bin","scale-zp.bin","aux.bin")]
+    for path in paths:
+        entry=new["files"][path.name]
+        if path.stat().st_size!=entry["bytes"] or digest(path)!=entry["sha256"]:
+            raise ValueError(f"W-image stream checksum mismatch: {path.name}")
+    groups_verified=0
+    with (source.open("rb") as native_file,paths[0].open("rb") as w_file,
+          paths[1].open("rb") as m_file,paths[2].open("rb") as aux_file):
+        with (mmap.mmap(native_file.fileno(),0,access=mmap.ACCESS_READ) as native,
+              mmap.mmap(w_file.fileno(),0,access=mmap.ACCESS_READ) as w,
+              mmap.mmap(m_file.fileno(),0,access=mmap.ACCESS_READ) as m,
+              mmap.mmap(aux_file.fileno(),0,access=mmap.ACCESS_READ) as auxiliary):
+            for name,entry in new["matrices"].items():
+                orig=old["matrices"][name]
+                n,k=orig["rows"],orig["cols"]
+                if (n,k)!=(entry["n"],entry["k"]):
+                    raise ValueError(f"matrix shape changed: {name}")
+                groups=k//64
+                for tile in range(0,n//16,2):
+                    at=orig["offset"]+tile//2*groups*1152
+                    native_rec=np.ndarray((groups,1152),"u1",native,at)
+                    for half in range(min(2,n//16-tile)):
+                        idx=(tile+half)*groups
+                        weight=np.ndarray((groups,512),"u1",w,entry["weight_offset"]+idx*512)
+                        meta=np.ndarray((groups,40),"u1",m,entry["meta_offset"]+idx*40)
+                        if not (np.array_equal(weight,native_rec[:,half*512:(half+1)*512])
+                            and np.array_equal(meta[:,:32],native_rec[:,1088+half*32:1120+half*32])
+                            and np.array_equal(meta[:,32:],native_rec[:,1024+half*8:1032+half*8])):
+                            raise ValueError(f"native half-panel differs: {name} / OC16 {tile+half}")
+                        groups_verified+=groups
+                    del native_rec,weight,meta
+                end=entry["weight_offset"]+entry["payload_bytes"]
+                pad=entry["zero_stripe_pad_bytes"]
+                if entry["weight_offset"]%STRIPE or w[end:end+pad]!=bytes(pad):
+                    raise ValueError(f"bad stripe alignment or padding: {name}")
+            for name,entry in new["aux"].items():
+                orig=old["extras"][name]
+                p0,p1=entry["offset"],entry["offset"]+entry["bytes"]
+                if auxiliary[p0:p1]!=native[orig["offset"]:orig["end"]]:
+                    raise ValueError(f"auxiliary differs: {name}")
+    return dict(matrices=len(new["matrices"]),auxiliary=len(new["aux"]),
+                oc16_g64_records=groups_verified,byte_differences=0)
+
+
 if __name__=="__main__":
     p=ArgumentParser(description=__doc__)
     p.add_argument("source",type=Path)
     p.add_argument("out",type=Path)
+    p.add_argument("--verify",action="store_true")
     a=p.parse_args()
-    build(a.source,a.out)
+    if a.verify:
+        print(json.dumps(verify(a.source,a.out)))
+    else:
+        build(a.source,a.out)
