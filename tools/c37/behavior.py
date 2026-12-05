@@ -125,6 +125,8 @@ def run(args):
                 return -1
 
         struct.pack_into("<II",image,start+64,pos&1,pos)
+        if case.get("cached_history"):
+            struct.pack_into("<I",image,start+84,max(pos-1,0))
         buf=(ct.c_uint8*len(image)).from_buffer(image)
         n=ct.c_uint64()
         if execute(buf,len(image),base,span,caps,CALLBACK(layer),None,ct.byref(n)):

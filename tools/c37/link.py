@@ -86,7 +86,7 @@ def audit(text):
     return n
 
 
-def image(obj, root, *, base, span, bank, pos):
+def image(obj, root, *, base, span, bank, pos, history_valid=0):
     text=link_text(obj)
     d=json.loads((root/"case.json").read_bytes())
     if (base%4096 or span%4096 or base not in (0x40000000,0x800000000)
@@ -103,6 +103,11 @@ def image(obj, root, *, base, span, bank, pos):
     params_bytes=(80 if historic else 72)+(4 if hot else 0)
     if hot and not historic:
         raise ValueError("native hot templates require the dynamic context header")
+    cache=d.get("cached_history",False)
+    if (cache and not (hot and historic and 0<=history_valid<=pos)
+            or not cache and history_valid):
+        raise ValueError("invalid decoded-history lineage")
+    params_bytes+=4 if cache else 0
     c31l_at=data_at+params_bytes
     dict_at=c31l_at+len(table)
     dn_at=dict_at+len(dictionary)
@@ -132,6 +137,8 @@ def image(obj, root, *, base, span, bank, pos):
         params+=struct.pack("<II",history_at,d["theta"])
     if hot:
         params+=struct.pack("<I",hot_at)
+    if cache:
+        params+=struct.pack("<I",history_valid)
     data=text.ljust(data_at,b"\0")+params+table+dictionary+dn+attn+head+historic
     if hot:
         data=data.ljust(hot_at,b"\0")+hot
@@ -147,8 +154,9 @@ if __name__=="__main__":
     p.add_argument("--span",type=lambda x:int(x,0),default=0x20000000)
     p.add_argument("--bank",type=int,choices=(0,1),default=0)
     p.add_argument("--pos",type=int,default=0)
+    p.add_argument("--history-valid",type=int,default=0)
     a=p.parse_args()
-    blob,report=image(a.object,a.recipe,base=a.base,span=a.span,bank=a.bank,pos=a.pos)
+    blob,report=image(a.object,a.recipe,base=a.base,span=a.span,bank=a.bank,pos=a.pos,history_valid=a.history_valid)
     (a.recipe/"npc.bin").write_bytes(blob)
     (a.recipe/"npc.elf").write_bytes(elf(blob))
     (a.recipe/"tcm.json").write_text(json.dumps(report,indent=2)+"\n")

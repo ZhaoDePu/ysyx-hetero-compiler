@@ -31,7 +31,9 @@ module stage_tb (
   output wire bench_debug, output reg [11:0] bench_fault_flags,
   output wire [8:0] bench_vc_pc,
   output wire bench_vc_issue, output wire [10:0] bench_vc_tag,
-  output wire [2:0] bench_cpu_kind
+  output wire [2:0] bench_cpu_kind,
+  output wire bench_compute_store,bench_compute_is_vc,
+  output wire [21:0] bench_compute_addr,output wire [511:0] bench_compute_data
 );
   valence_s28_gen2_tile_top dut (
 `ifdef PROJECTION_FPGA
@@ -66,6 +68,13 @@ module stage_tb (
   assign bench_mailbox_ack= dut.front.ctrl.dv && dut.front.ctrl.dw &&
                             dut.front.ctrl.da==32'h1000009c && dut.front.ctrl.ready;
   assign bench_ack_word=dut.front.ctrl.dd;
+`ifdef C41_A15
+  assign bench_vc_busy=dut.vc.state!=0;
+  assign bench_vc_pc=dut.vc.vc.pc;
+  assign bench_vc_issue=dut.issue[1] && dut.ready[1];
+  assign bench_vc_tag=dut.desc[322] ? 11'd1024 :
+       {1'b0,dut.desc[323],dut.desc[264:256]};
+`else
   assign bench_vc_busy=(dut.vc.legacy.state!=0 || dut.vc.quant_owner);
   assign bench_tma_busy=|dut.front.tma.active;
   assign bench_npc_live=dut.front.ctrl.active && !dut.front.ctrl.halted;
@@ -73,6 +82,7 @@ module stage_tb (
   assign bench_vc_issue=dut.vc.take;
   assign bench_vc_tag=dut.vc.descriptor[66] ? 11'd1024 :
        {1'b0,dut.vc.descriptor[67],dut.vc.descriptor[8:0]};
+`endif
   wire c38_dv=dut.front.ctrl.dv, c38_dw=dut.front.ctrl.dw;
   wire [31:0] c38_da=dut.front.ctrl.da;
   assign bench_cpu_kind=!bench_npc_live ? 3'd6 :
@@ -82,9 +92,18 @@ module stage_tb (
        c38_da==32'h10000064 ? 3'd4 : 3'd5;
   always @(posedge clk) begin
     if (rst || host_start) bench_fault_flags <= 0;
-    else bench_fault_flags <= bench_fault_flags | {2'd0,dut.vc.legacy.vc_fault,
-        dut.vc.legacy.io_fault,dut.front.ctrl.error && dut.front.ctrl.dv,dut.front.ctrl.trap,
+    else bench_fault_flags <= bench_fault_flags | {2'd0,
+`ifdef C41_A15
+        dut.vc.vc_fault,dut.vc.io_fault,
+`else
+        dut.vc.legacy.vc_fault,dut.vc.legacy.io_fault,
+`endif
+        dut.front.ctrl.error && dut.front.ctrl.dv,dut.front.ctrl.trap,
         dut.front.t_failed,dut.sc_fail,dut.vc_fail,dut.tc_fail};
   end
+  assign bench_compute_store=dut.compute_valid && dut.compute_ready && dut.compute_write;
+  assign bench_compute_is_vc=dut.choose_vc;
+  assign bench_compute_addr=dut.choose_vc ? dut.vc_addr:dut.tc_addr;
+  assign bench_compute_data=dut.choose_vc ? dut.vc_wdata:dut.tc_wdata;
   assign bench_debug=dut.tc.mem_valid;
 endmodule

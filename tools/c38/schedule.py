@@ -18,6 +18,7 @@ from tools.c37.recipe import Part
 
 REPEATS=(133,134,138)
 HOT=139
+GQA=140
 B4=1152
 WEIGHT_TILE=0x20000
 WEIGHT_BANK=0x40000
@@ -62,6 +63,8 @@ def decode(dictionary, payload):
             fields=(byte(),value())
         elif kind==HOT:
             fields=(byte(),byte(),value())
+        elif kind==GQA:
+            fields=(byte(),)
         elif kind>=128:
             mask=byte()
             fields=tuple(value() if mask>>j&1 else 0 for j in range(8))
@@ -74,6 +77,8 @@ def decode(dictionary, payload):
 def dictionary_words(r):
     if r.kind==HOT:
         return r.words[2:]
+    if r.kind==GQA:
+        return ()
     return r.words
 
 
@@ -98,6 +103,8 @@ def encode(recipes):
             if kind==HOT:
                 out.extend(r.words[:2])
                 out.extend(value(r.words[2]))
+            elif kind==GQA:
+                out.extend(r.words)
             elif kind in REPEATS:
                 out.append(r.words[0])
                 out.extend(value(r.words[1]))

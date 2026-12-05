@@ -4,7 +4,7 @@
 .text
 .global _start
 .macro byte dst,tmp
-#ifdef C40_NPC
+#if defined(C40_NPC) && !defined(C41_ASIC_WORD)
     lbu \dst,0(x3)
 #else
     andi \tmp,x3,-4
@@ -45,6 +45,8 @@ _start:
 #endif
 #ifdef C37_L3_PROBE
     addi x15,x0,3
+#elif defined(C41_HEAD_PROBE)
+    addi x15,x0,24
 #else
     addi x15,x0,0
 #endif
@@ -70,6 +72,11 @@ next_layer:
     beq x10,x0,attention_template
     addi x13,x0,-1
     addi x14,x0,0
+#ifdef C41_HISTORY
+    lw x14,84(x2)
+    bltu x10,x14,fault
+    beq x10,x14,attention_template
+#endif
 history_template:
     lw x3,72(x2)
     jal x0,next
@@ -94,6 +101,10 @@ next:
     lw x10,132(x1)
     jal x0,next
 decode_kind:
+#ifdef C41_FAST_GQA
+    addi x6,x0,140
+    beq x10,x6,gqa_run
+#endif
 #ifdef C38_TURBO
     addi x6,x0,139
     beq x10,x6,hot_run
@@ -462,6 +473,15 @@ r_view_read:
     addi x10,x10,-24
 r_view:
     slli x10,x10,17
+#ifdef C41_HISTORY
+    lw x12,4(x2)
+    slli x6,x15,4
+    add x12,x12,x6
+    lw x12,72(x12)
+    srli x12,x12,16
+    slli x12,x12,19
+    add x10,x10,x12
+#endif
     lui x6,0x300
     add x10,x10,x6
     lw x6,44(x2)
@@ -484,4 +504,9 @@ r_finish:
 
 #ifdef C38_TURBO
 #include "../c38/hot.inc"
+#endif
+
+
+#ifdef C41_FAST_GQA
+#include "../c41/gqa.inc"
 #endif

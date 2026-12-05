@@ -49,6 +49,17 @@ static int load_plan(const struct options *o,struct plan *p)
         return -1;
 
     const uint32_t width=p->words[8], peak=p->words[3];
+    const uint32_t params_at=p->words[9];
+    if(u32(p->npc+params_at+4)==params_at+88u) {
+        const uint8_t *params=p->npc+params_at;
+        const uint32_t scratch=u32(params+44), second=u32(params+52), kv=u32(params+60);
+        if(p->npc_n<params_at+88u || u32(params+84)!=0 || !p->words[10] ||
+           scratch<p->words[4] || second<scratch || second-scratch!=(6u<<20) ||
+           second>peak || peak-second!=width ||
+           kv>p->words[4] || p->words[4]-kv<6u*128u*1088u ||
+           ((scratch|second|kv)&63u))
+            return -1;
+    }
     if((width!=4096 && width!=8192) || peak>(width==4096 ? (496u<<20):(1280u<<20)) ||
        ((p->words[2]|p->words[3]|p->words[4]|p->words[5]|p->words[6]|p->words[7])&63u))
         return -1;
@@ -158,10 +169,14 @@ static int execute22(volatile uint32_t *r,const struct options *o,const struct p
     upload(r+TCM,p->npc,p->npc_n);
     upload(r+VC,p->vc,sizeof(p->vc));
     barrier();
+    const int cached=u32(p->npc+x[9]+4)==x[9]+88u;
     for(unsigned pos=0;pos<o->steps;++pos) {
         if(pos) {
             r[TCM+(x[9]+64)/4]=pos&1u;
             r[TCM+(x[9]+68)/4]=pos;
+            /* The preceding launch committed. Its own native record is the
+             * only new entry not yet decoded into the private history view. */
+            if(cached) r[TCM+(x[9]+84)/4]=pos-1;
             barrier();
         }
         uint64_t cycles;
@@ -195,7 +210,7 @@ int main(int argc,char **arg)
     }
     struct options o={0};
     uint64_t last;
-    if(argc==2 && !strcmp(arg[1],"--version")) {puts("valence_gen2_e2e Gen2.2 C37/C38");return 0;}
+    if(argc==2 && !strcmp(arg[1],"--version")) {puts("valence_gen2_e2e Gen2.2 C41");return 0;}
     int check_plan=argc>1 && !strcmp(arg[1],"--check-plan");
     if(check_plan) {
         /* Reuse the ordinary parsing and DDR aperture rules for the offline audit. */
