@@ -22,8 +22,9 @@
 #define BOARD_BASE UINT64_C(0xa0000000)
 #define STATE_MIN UINT64_C(20201472)
 #define KV_RECORD 1088u
+#define HIGH_FALLBACK_WINDOW (128u*1024u*1024u)
 
-struct mapping { int fd; uint64_t address; size_t size,window; void *mem; };
+struct mapping { int fd; uint64_t address; size_t size,window; void *mem; int gen3_dma; };
 struct linux_io {
     struct mapping control,pool,bond;
     int cached;
@@ -76,6 +77,7 @@ static void wait_poll(void *unused)
 static int sync_pool(const struct linux_io *b,uint64_t off,uint64_t len,int cpu)
 {
     if(!len) return 0;
+    if(off>b->pool.size || len>b->pool.size-off) return -1;
     if(!b->cached){ __sync_synchronize(); return 0; }
     struct valence_cbuf_sync range={off,len,0,0};
     const unsigned long op=cpu?VALENCE_CBUF_IOC_SYNC_FOR_CPU:VALENCE_CBUF_IOC_SYNC_FOR_DEVICE;
@@ -107,7 +109,7 @@ static int map_info(const char *path,const char *item,uint64_t *value)
     line[strcspn(line,"\r\n")]=0;
     return number(line,value);
 }
-static int cbuf_info(int fd,uint64_t *base,uint64_t *span,uint64_t *window)
+static int cbuf_info(int fd,uint64_t *base,uint64_t *span,uint64_t *window,int *gen3_dma)
 {
     const uint64_t low=UINT64_C(0x40000000),low_end=UINT64_C(0x60000000);
     const uint64_t high=UINT64_C(0x800000000),high_end=UINT64_C(0x860000000);
@@ -118,6 +120,7 @@ static int cbuf_info(int fd,uint64_t *base,uint64_t *span,uint64_t *window)
     *base=info.phys_base;
     *span=info.pool_size;
     *window=info.pool_size;
+    *gen3_dma=0;
     if(info.abi_version==VALENCE_CBUF_ABI_VER)
         return *base>=low && *base<low_end && *span<=low_end-*base ? 0:-1;
     if(info.abi_version!=VALENCE_CBUF_HIGH_ABI || *base<high || *base>=high_end ||
@@ -130,6 +133,11 @@ static int cbuf_info(int fd,uint64_t *base,uint64_t *span,uint64_t *window)
         fputs("High cbuf declares CPU_ONLY. A DMA-enabled Gen3 driver is required.\n",stderr);
         return -1;
     }
+    if(!(caps.features&VALENCE_CBUF_GEN3_DMA)){
+        fputs("High cbuf does not advertise GEN3_DMA.\n",stderr);
+        return -1;
+    }
+    *gen3_dma=1;
     if(!(caps.features&VALENCE_CBUF_WINDOWED) && caps.max_mmap_bytes!=*span) return -1;
     *window=caps.max_mmap_bytes;
     return 0;
@@ -142,7 +150,7 @@ static int open_map(struct mapping *m,const char *path,int cbuf)
     if(m->fd<0 || flock(m->fd,LOCK_EX|LOCK_NB)) return -1;
     uint64_t window=0;
     if(cbuf){
-        if(cbuf_info(m->fd,&m->address,&span,&window)) return -1;
+        if(cbuf_info(m->fd,&m->address,&span,&window,&m->gen3_dma)) return -1;
     } else {
         uint64_t offset;
         if(map_info(path,"addr",&m->address) || map_info(path,"size",&span) ||
@@ -156,9 +164,18 @@ static int open_map(struct mapping *m,const char *path,int cbuf)
     }
     m->size=(size_t)span;
     m->window=cbuf?(size_t)window:m->size;
-    if(m->window==m->size)
+    if(m->window==m->size){
         m->mem=mmap(NULL,m->size,PROT_READ|PROT_WRITE,MAP_SHARED,m->fd,0);
-    return m->mem==MAP_FAILED?-1:0;
+        if(m->mem==MAP_FAILED){
+            if(!m->gen3_dma || m->size<=HIGH_FALLBACK_WINDOW ||
+               (errno!=ENOMEM && errno!=ENXIO && errno!=EAGAIN && errno!=EINVAL)) return -1;
+            /* The driver advertised a whole VMA. A local mapping-resource
+             * failure can still use its smaller, one-live-VMA requests. */
+            m->mem=NULL;
+            m->window=HIGH_FALLBACK_WINDOW;
+        }
+    }
+    return 0;
 }
 static void close_map(struct mapping *m)
 {
@@ -209,6 +226,11 @@ static int pool_transfer(const struct linux_io *b,uint64_t off,size_t bytes,
 
 static int pool_copy(const struct linux_io *b,uint64_t from,uint64_t to,size_t bytes)
 {
+    /* The current DMA-written record must share no cacheline with CPU
+     * history writes. Both ends and the record length are 64 B aligned. */
+    if((from|to|bytes)&63u) return -1;
+    if(from>b->pool.size || bytes>b->pool.size-from ||
+       to>b->pool.size || bytes>b->pool.size-to) return -1;
     if(b->pool.mem){
         uint8_t *pool=b->pool.mem;
         if(sync_pool(b,from,bytes,1)) return -1;
