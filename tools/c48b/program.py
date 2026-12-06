@@ -41,7 +41,7 @@ def encode(header, commands, tensors):
 
 def main_image(image):
     hdr, commands, tensors = split(image)
-    if hdr[7] not in (1, 2, 4) or commands[-1].opcode != 6:
+    if hdr[7] not in (1, 2, 3, 4) or commands[-1].opcode != 6:
         raise ValueError("target mode")
     final, = [x for x in commands if (x.opcode,x.subop,x.layer,x.aux)==(3,1,255,24)]
     # The candidate VOP writes FP32 to fixed block 1536, within the A8 role.
@@ -59,9 +59,10 @@ def draft_image(meta, w4, metadata, *, repair):
     prep = Descriptor(3,5,255,0,1,0,0,0,0,h,2*h,NULL,NULL,embed,TAP,
                       SRAM["a8"][0]//64,24)
     if repair:
-        kv = replace(commands[6], subop=1, epi=0)
+        # Signed RTL supports normal GQA, including native KV8 write. Its
+        # projection and attention outputs are dead after the final barrier.
         end = replace(commands[-1], src0=0, aux=NO_AUX)
-        commands = [*commands[:2], *commands[3:5], kv, end]
+        commands = [*commands[:7],end]
     return encode(hdr, [prep, *commands], tensors)
 
 
@@ -116,7 +117,7 @@ def build(pack, config, target, out):
         (out/f"{phase}.g3mc.bin").write_bytes(draft_image(meta,w4,metadata,repair=phase=="repair"))
     for source in sorted(target.glob("*.g3mc.bin")):
         head = HEADER.unpack_from(source.read_bytes())
-        if head[7] not in (1,2,4) or head[6]&2:
+        if head[7] not in (1,2,3,4) or head[6]&2:
             continue
         (out/("tap-"+source.name)).write_bytes(main_image(source.read_bytes()))
     if not any(out.glob("tap-*.g3mc.bin")):

@@ -84,8 +84,8 @@ static int telemetry(struct app *a,unsigned tokens,double prefill,double decode)
                s.counters[0][3],s.counters[1][3],s.counters[2][3],s.counters[3][2],
                a->pos,a->backend->limit,a->mode)<0) return -1;
     if(a->backend->mtp>1 &&
-       fprintf(a->out," mtp_m=%u mtp_draft=ngram mtp_rounds=%u mtp_accepted=%u mtp_tau=%.2f mtp_replays=%u",
-               a->backend->mtp,a->rounds,a->accepted,
+       fprintf(a->out," mtp_m=%u mtp_draft=%s mtp_rounds=%u mtp_accepted=%u mtp_tau=%.2f mtp_replays=%u",
+               a->backend->mtp,a->backend->official?"mtp":"ngram",a->rounds,a->accepted,
                a->rounds?(double)a->accepted/a->rounds:0.0,a->replays)<0) return -1;
     if(a->backend->prefill_chunk>1 &&
        fprintf(a->out," prefill_chunk=%u",a->backend->prefill_chunk)<0) return -1;
@@ -139,7 +139,8 @@ static int turn(struct app *a,const uint8_t *s,size_t len)
             chat_utf8_feed(&utf8,value,size,emit,a->out))) { rc=-1;break; }
         unsigned m=a->backend->mtp;
         if(m>budget-written) m=budget-written;
-        if(m>1 && !pause_speculation) count=draft_ngram(a->history,a->pos,token,draft,m-1);
+        if(m>1 && !pause_speculation)
+            count=a->backend->official?1:draft_ngram(a->history,a->pos,token,draft,m-1);
         written++;
         if(!count){
             const double one=now();
@@ -156,7 +157,8 @@ static int turn(struct app *a,const uint8_t *s,size_t len)
             const uint32_t accepted=result[i-1];
             a->history[a->pos++]=accepted;
             value=chat_bpe_token(a->bpe,accepted,&size);
-            if(!value || chat_utf8_feed(&utf8,value,size,emit,a->out)){rc=-1;break;}
+            if(!value || (!chat_bpe_special(a->bpe,accepted) &&
+               chat_utf8_feed(&utf8,value,size,emit,a->out))){rc=-1;break;}
             written++;
         }
         next=result[granted-1];

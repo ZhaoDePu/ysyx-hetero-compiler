@@ -36,7 +36,7 @@ struct linux_io {
     const char *input_file;
 };
 struct options {
-    const char *uio,*bond,*pool,*program,*tcm,*w4,*meta,*aux,*fp16,*drafts,*input;
+    const char *uio,*bond,*pool,*program,*tcm,*w4,*meta,*aux,*fp16,*drafts,*input,*official_dir;
     uint32_t token,steps,cap_probe,reset_counters,timeout_cycles,poll_limit,p5m2_build;
     double mhz;
     unsigned mtp,prefill_chunk;
@@ -497,20 +497,16 @@ static unsigned supported_mtp(unsigned request,uint32_t caps,enum draft_mode dra
     return request;
 }
 
-static enum draft_mode select_draft(struct linux_io *io,unsigned m,enum draft_mode option,
-                                   uint32_t expected)
+#include "official.inc"
+
+static enum draft_mode select_draft(unsigned m,enum draft_mode option,int official)
 {
     if(m<=1) return DRAFT_OFF;
-    const int requested=option==DRAFT_MTP || option==DRAFT_AUTO;
-    /* Set transport_ready only after TAP lifetime, draft position and KV-only
-     * repair are verified against the same built hardware revision. */
-    const enum g48_path path=g48_path(read_reg(io,G44_CAPS),read_reg(io,G44_BUILD),
-                                     expected,m,requested,0);
-    if(path==G48_BUILD_MISMATCH)
-        fputs("P5-M2 official MTP transport is unverified; using the C47B draft path.\n",stderr);
-    else if(option==DRAFT_MTP)
-        fputs("Official MTP unavailable on this build; using the C47B draft path.\n",stderr);
-    return option==DRAFT_MTP?DRAFT_NGRAM:option;
+    if(option==DRAFT_MTP && !official){
+        fputs("Official MTP unavailable on this build. Using the C47B n-gram path.\n",stderr);
+        return DRAFT_NGRAM;
+    }
+    return option;
 }
 
 static void show(const struct g44_mail *m,double mhz)
@@ -557,6 +553,7 @@ static int args(int argc,char **argv,struct options *o)
         else if(!strcmp(k,"--aux")) target=&o->aux;
         else if(!strcmp(k,"--two-stage-fp16")) target=&o->fp16;
         else if(!strcmp(k,"--drafts")) target=&o->drafts;
+        else if(!strcmp(k,"--official-mtp-dir")) target=&o->official_dir;
         else if(!strcmp(k,"--prompt-tokens")) target=&o->prompt_tokens;
         else if(!strcmp(k,"--input")) target=&o->input;
         if(target) {*target=v;continue;}
@@ -587,7 +584,7 @@ static int args(int argc,char **argv,struct options *o)
 }
 
 static int board_prefill(struct g44_board *board,struct mtp_plans *plans,
-                         const char *path,unsigned maximum,uint32_t history[2048],size_t *used)
+                         struct official *official,const char *path,unsigned maximum,uint32_t history[2048],size_t *used)
 {
     FILE *f=fopen(path,"r");
     if(!f) return -1;
@@ -609,7 +606,9 @@ static int board_prefill(struct g44_board *board,struct mtp_plans *plans,
         const unsigned slots=g44_prefill_slots(maximum,count-pos);
         struct g44_mail mail;
         uint32_t next;
-        if(interrupted || g44_prefill(board,plans->by_m[slots],history+pos,&next,&mail)) return -1;
+        if(interrupted || (official->enabled?
+           official_prefill(official,history+pos,slots,&next,&mail):
+           g44_prefill(board,plans->by_m[slots],history+pos,&next,&mail))) return -1;
         pos+=slots;
         starts++;
     }
@@ -627,7 +626,7 @@ int main(int argc,char **argv)
               "       gen3-board --bond-uio DEVICE --program G3MC --tcm TCM --w4 W4 --meta META --aux AUX\n"
               "       [--cbuf-dev DEVICE | --pool-uio DEVICE] [--token ID --steps N] [--drafts FILE]\n"
               "       [--prompt-tokens FILE --prefill-chunk auto|1|2|4]\n"
-              "       [--mtp 1|2|3|4] [--draft auto|ngram|mtp|off] [--p5m2-build ID]\n"
+              "       [--mtp 1|2|3|4] [--draft auto|ngram|mtp|off] [--p5m2-build ID] [--official-mtp-dir DIRECTORY]\n"
               "       [--two-stage-fp16 FILE] [--freq-mhz MHZ] [--reset-counters] [--input HIDDEN]\n",stderr);
         return 2;
     }
@@ -641,6 +640,7 @@ int main(int argc,char **argv)
     struct g44_board board;
     struct g3_program program;
     struct mtp_plans plans={0};
+    struct official official={0};
     struct g44_span regions[G44_REGIONS]={{0,0}};
     struct g44_io api={&io,read_reg,write_reg,wait_poll,stage};
     uint8_t raw[16384],tcm[16384];
@@ -653,11 +653,12 @@ int main(int argc,char **argv)
         goto out;
     }
     const uint32_t caps=read_reg(&io,G44_CAPS);
-    const unsigned active_m=supported_mtp(o.mtp,caps,o.draft);
+    const unsigned active_m=effective_mtp(&o,caps,read_reg(&io,G44_BUILD));
+    const int use_official=signed_official(&o,&io,active_m);
     const unsigned prefill=o.prompt_tokens?g44_prefill_limit(o.prefill_chunk,caps):1;
     const unsigned plan_m=prefill>active_m?prefill:active_m;
     if(!o.cap_probe && !o.drafts)
-        o.draft=select_draft(&io,active_m,o.draft,o.p5m2_build);
+        o.draft=select_draft(active_m,o.draft,use_official);
     if(!o.cap_probe && o.pool==NULL){
         uint8_t header[64];
         if(aux_header(o.aux,header)) goto out;
@@ -669,7 +670,7 @@ int main(int argc,char **argv)
     if(o.cap_probe) {result=0;goto out;}
     if((read_reg(&io,G44_STATUS)&(G44_IDLE|G44_RUNNING|G44_ALL_B))!=(G44_IDLE|G44_ALL_B) ||
        read_file(o.program,raw,sizeof(raw),&bytes) || g44_parse(&program,raw,bytes,caps) ||
-       (!!(program.flags&2u)!=!!o.fp16) || ((o.mtp || o.prompt_tokens) ? program.m!=1 : ((program.m>1)!=!!o.drafts)) ||
+       (!!(program.flags&2u)!=!!o.fp16) || ((active_m>1 || o.mtp || o.prompt_tokens) ? program.m!=1 : ((program.m>1)!=!!o.drafts)) ||
        load_mtp_plans(&plans,&program,o.program,plan_m,caps) ||
        read_file(o.tcm,tcm,sizeof(tcm),&tcm_size) || tcm_size!=sizeof(tcm) ||
        le32(tcm+0x3b00)!=0x32424e47 || le32(tcm+0x3b04)!=BOARD_BASE ||
@@ -690,6 +691,13 @@ int main(int argc,char **argv)
         fputs("physical pool, Bond UIO, auxiliary directory or matrix span check failed\n",stderr);
         goto out;
     }
+    if(use_official && official_open(&official,&io,&board,&o,&plans,plan_m)){
+        if(o.draft==DRAFT_MTP){
+            fputs("Signed P5-M2 official MTP assets or cbuf allocation are invalid.\n",stderr);
+            goto out;
+        }
+        fputs("Official MTP assets or cbuf allocation are unavailable. Using the C47B path.\n",stderr);
+    }
     if(o.drafts && !(drafts=fopen(o.drafts,"r"))) goto out;
     const uint32_t need=63u|((program.flags&1u)?1u<<11:0)|((program.flags&2u)?1u<<6:0)|
                           ((program.flags&4u)||plan_m>1?G44_CAP_MTP:0);
@@ -702,7 +710,7 @@ int main(int argc,char **argv)
     if(o.reset_counters) write_reg(&io,G44_CTRL,G44_RESET);
     uint32_t history[2048];
     size_t used=0;
-    if(o.prompt_tokens && board_prefill(&board,&plans,o.prompt_tokens,prefill,history,&used)){
+    if(o.prompt_tokens && board_prefill(&board,&plans,&official,o.prompt_tokens,prefill,history,&used)){
         fputs("Prompt prefill failed (parse, context or hardware).\n",stderr);
         goto out;
     }
@@ -714,7 +722,16 @@ int main(int argc,char **argv)
         const uint32_t seed=board.next;
         struct g44_mail mail;
         int step_result;
-        if(active_m>1){
+        if(official.enabled){
+            const uint64_t before=official.cycles;
+            const uint32_t pos=board.position;
+            step_result=official_batch(&official,seed,tokens,&delivered,&mail);
+            if(!step_result){
+                const int paired=pos && board.max_ctx-pos>=2;
+                count=(unsigned)paired;
+                mail.cycles=official.cycles-before;
+            }
+        }else if(active_m>1){
             const unsigned room=board.max_ctx-board.position;
             const unsigned request=room<active_m?room:active_m;
             count=0;
@@ -739,7 +756,7 @@ int main(int argc,char **argv)
         for(unsigned j=0;j<delivered;j++) printf("token_id=%" PRIu32 "\n",tokens[j]);
         if(active_m>1){
             if(!count) single_cycles=mail.cycles;
-            else if(!o.drafts && o.draft==DRAFT_AUTO){
+            else if(!official.enabled && !o.drafts && o.draft==DRAFT_AUTO){
                 batch_cycles+=mail.cycles;
                 batch_tokens+=delivered;
                 if(single_cycles && batch_cycles/batch_tokens>single_cycles) pause_ngram=1;
@@ -747,7 +764,8 @@ int main(int argc,char **argv)
             if(used+delivered>sizeof(history)/sizeof(*history)) used=0;
             history[used++]=seed;
             for(unsigned j=1;j<delivered;j++) history[used++]=tokens[j-1];
-            printf("mtp_m=%u mtp_accepted=%u mtp_replays=%u\n",count+1,delivered,replays);
+            printf("mtp_m=%u mtp_accepted=%u mtp_replays=%u%s\n",count+1,delivered,replays,
+                   official.enabled?" mtp_draft=mtp":"");
         }
         show(&mail,o.mhz);
     }

@@ -24,6 +24,7 @@ struct chat_backend {
     int tune_mtp;
     int (*batch)(void *,uint32_t,const uint32_t *,unsigned,uint32_t[4],unsigned *,unsigned *);
     int (*prefill)(void *,const uint32_t *,unsigned,uint32_t *);
+    int official;
 };
 
 static inline int chat_context_supported(unsigned ctx)

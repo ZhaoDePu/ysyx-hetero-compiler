@@ -14,8 +14,9 @@ from tools.c36.speculation import fork
 from tools.c42.bench import PROMPTS
 from tools.c42.tokenizer import Tokenizer
 from tools.c46.replay import tokens
-from tools.c48a.replay import CHAT, Session
+from tools.c48a.replay import CHAT, Compact, Session
 from tools.c48a.pack import EOS
+from tools.c48b.repair_probe import update
 
 
 BUBBLE = "请用 Python 编写完整的冒泡排序函数 bubble_sort(arr)，函数返回排序后的列表。只输出代码。"
@@ -27,7 +28,17 @@ def hashes(h, logits, s):
                 state=sha256(json.dumps(state_bytes(s),sort_keys=True).encode()).hexdigest())
 
 
-def trace(model, tok, source, ids, session, limit, select):
+class CompactSession(Session):
+    def consume(self,t,need_head):
+        if self.h is not None:
+            _, cache = update(self.model,t,self.h,self.draft.pos)
+            self.draft.kv.setdefault("mtp.layers.0.self_attn.",[]).append((cache[:2],cache[2:]))
+            self.draft.pos += 1
+        self.h, scores = self.model.step(t,self.target,need_head)
+        return scores
+
+
+def trace(model, tok, source, ids, session, limit, select, compact=None):
     for j, t in enumerate(ids):
         scores=session.consume(t,j==len(ids)-1)
     start=fork(session.target)
@@ -39,7 +50,8 @@ def trace(model, tok, source, ids, session, limit, select):
             break
         dr=fork(session.draft)
         h,_=model.draft(t,session.h,dr,False)
-        draft_scores=model.lin(PREFIX+"embed_tokens",h)[select]
+        draft_scores=(compact.head(16384,h) if compact is not None else
+                      model.lin(PREFIX+"embed_tokens",h)[select])
         guess=int(select[draft_scores.argmax()])
         seeds.append(t)
         candidates.append(guess)
@@ -83,11 +95,12 @@ def run(a):
     scenarios=[("four-turns",list(CHAT),8),("bubble",[BUBBLE],160)]
     scenarios += [(n,[q],16) for n,(q,_) in PROMPTS.items()]
     result={}
+    compact=Compact(a.lib/"gen3.so",a.pack) if a.pack else None
     for label, qs, limit in scenarios:
-        session=Session(model)
+        session=CompactSession(model) if compact is not None else Session(model)
         result[label]=[]
         for i, question in enumerate(qs):
-            row=trace(model,tok,a.source,tokens(tok,question,i>0),session,limit,select)
+            row=trace(model,tok,a.source,tokens(tok,question,i>0),session,limit,select,compact)
             row["prompt"]=question
             result[label].append(row)
             print(label,i,len(row["input_ids"]),flush=True)
@@ -99,4 +112,5 @@ if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     for n in ("source","weights","ids","lib","out"):
         p.add_argument("--"+n,type=Path,required=True)
+    p.add_argument("--pack",type=Path)
     run(p.parse_args())

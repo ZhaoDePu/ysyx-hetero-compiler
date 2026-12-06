@@ -140,9 +140,9 @@ static int mailbox(struct g44_board *b,unsigned m,unsigned prefix,int head,struc
     return cancel(b);
 }
 
-int g44_case_ex(struct g44_board *b,struct g3_program *p,const uint32_t *input,
-                unsigned prefix,unsigned head,unsigned reply,g44_arm_fn arm,void *ctx,
-                struct g44_mail *out)
+static int run_case(struct g44_board *b,struct g3_program *p,const uint32_t *input,
+                    unsigned prefix,unsigned head,unsigned reply,uint32_t history,
+                    g44_arm_fn arm,void *ctx,struct g44_mail *out)
 {
     if(!b || !p || !out || !input || b->poisoned || !ready(b) ||
        !p->m || p->m>4 || prefix>p->m ||
@@ -150,7 +150,7 @@ int g44_case_ex(struct g44_board *b,struct g3_program *p,const uint32_t *input,
        p->m>b->max_ctx || b->position>b->max_ctx-p->m ||
        ((p->flags&2u) && !b->regions[G44_FP16].addr))
         return -1;
-    if(g3_patch(p,b->position+1,prefix,b->position==0)) return -1;
+    if(history>b->position || g3_patch(p,history+1,prefix,b->position==0)) return -1;
     if(p->m>1){
         /* Match the P5 signed fixture: v3.2 image and host-owned commit
          * fields for DNE/GQA/BARRIER. The dispatcher injects EPOCH_CFG. */
@@ -168,12 +168,26 @@ int g44_case_ex(struct g44_board *b,struct g3_program *p,const uint32_t *input,
                   ((p->flags&2u)?1u<<28:0)|((p->flags&1u)?1u<<29:0)|
                   (!b->position?1u<<30:0));
     wr(b,G44_SEQ,b->position);
-    wr(b,G44_CONTEXT,b->position);
+    wr(b,G44_CONTEXT,history);
     wr(b,G44_BANK,bank_word(b->bank));
     wr(b,G44_TIMEOUT,b->timeout_cycles);
     if(arm && arm(ctx)) return -1;
     wr(b,G44_CTRL,G44_START);
     return mailbox(b,p->m,reply,(int)head,out);
+}
+
+int g44_case_ex(struct g44_board *b,struct g3_program *p,const uint32_t *input,
+                unsigned prefix,unsigned head,unsigned reply,g44_arm_fn arm,void *ctx,
+                struct g44_mail *out)
+{
+    return b?run_case(b,p,input,prefix,head,reply,b->position,arm,ctx,out):-1;
+}
+
+int g44_companion(struct g44_board *b,struct g3_program *p,uint32_t token,
+                  int head,struct g44_mail *out)
+{
+    if(!b || !p || p->m!=1 || !b->position || token>=G3_VOCAB) return -1;
+    return run_case(b,p,&token,1,(unsigned)!!head,1,b->position-1,NULL,NULL,out);
 }
 
 int g44_case(struct g44_board *b,struct g3_program *p,const uint32_t *input,

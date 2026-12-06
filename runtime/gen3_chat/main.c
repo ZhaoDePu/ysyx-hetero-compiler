@@ -17,6 +17,7 @@ struct hardware {
     struct g44_board device;
     struct g3_program program;
     struct mtp_plans plans;
+    struct official official;
     uint8_t image[G3_MAX_IMAGE];
     uint32_t before[6][4];
     uint64_t wall;
@@ -78,10 +79,11 @@ static int hw_open(struct hardware *h,struct chat_backend *backend,const struct 
         return -1;
     }
     const uint32_t caps=read_reg(io,G44_CAPS);
-    const unsigned mtp=supported_mtp(v->mtp,caps,v->draft);
+    const unsigned mtp=effective_mtp(v,caps,read_reg(io,G44_BUILD));
+    const int use_official=signed_official(v,io,mtp);
     const unsigned prefill=g44_prefill_limit(v->prefill_chunk,caps);
     const unsigned plan_m=prefill>mtp?prefill:mtp;
-    const enum draft_mode actual=select_draft(io,mtp,v->draft,v->p5m2_build);
+    const enum draft_mode actual=select_draft(mtp,v->draft,use_official);
     if(read_file(v->program,h->image,sizeof(h->image),&bytes) ||
        g44_parse(&h->program,h->image,bytes,caps) || h->program.m!=1 ||
        h->program.flags!=(unsigned)!strcmp(o->mode,"dual") ||
@@ -109,14 +111,23 @@ static int hw_open(struct hardware *h,struct chat_backend *backend,const struct 
         tcm[0x3b20+i]=(uint8_t)(v->timeout_cycles>>(8*i));
     }
     if(g44_load_tcm(&h->device,tcm,sizeof(tcm))) return -1;
+    if(use_official && official_open(&h->official,io,&h->device,v,&h->plans,plan_m)){
+        if(v->draft==DRAFT_MTP){
+            fputs("Signed P5-M2 official MTP assets or cbuf allocation are invalid.\n",stderr);
+            return -1;
+        }
+        fputs("Official MTP assets or cbuf allocation are unavailable. Using the C47B path.\n",stderr);
+    }
+    backend->official=h->official.enabled;
     backend->limit=io->max_ctx;
     backend->mtp=mtp;
     backend->prefill_chunk=prefill;
-    backend->tune_mtp=actual==DRAFT_AUTO;
+    backend->tune_mtp=!backend->official && actual==DRAFT_AUTO;
     for(unsigned i=0;i<G44_REGIONS;i++){
         const uint64_t end=io->offset[i]+io->size[i];
         if(end>backend->pool_bytes) backend->pool_bytes=end;
     }
+    if(backend->official) backend->pool_bytes=h->official.layout.high_water;
     return 0;
 }
 
@@ -124,6 +135,7 @@ static int hw_step(void *ctx,uint32_t token,uint32_t *next)
 {
     struct hardware *h=ctx;
     struct g44_mail m;
+    if(h->official.enabled) return official_prefill(&h->official,&token,1,next,&m);
     uint32_t out[4];
     unsigned delivered=0;
     h->device.next=token;
@@ -141,6 +153,7 @@ static int hw_prefill(void *ctx,const uint32_t *tokens,unsigned slots,uint32_t *
 {
     struct hardware *h=ctx;
     struct g44_mail mail;
+    if(h->official.enabled) return official_prefill(&h->official,tokens,slots,next,&mail);
     if(interrupted || g44_prefill(&h->device,h->plans.by_m[slots],tokens,next,&mail)){
         fprintf(stderr,"Gen3 prefill failed at SEQ_POS=%u slots=%u STATUS=0x%08x ERROR=%u\n",
                 h->device.position,slots,read_reg(&h->io,G44_STATUS),read_reg(&h->io,G44_ERROR));
@@ -155,6 +168,10 @@ static int hw_batch(void *ctx,uint32_t token,const uint32_t *draft,unsigned coun
 {
     struct hardware *h=ctx;
     struct g44_mail mail;
+    if(h->official.enabled){
+        *replays=0;
+        return official_batch(&h->official,token,out,delivered,&mail);
+    }
     h->device.next=token;
     if(interrupted || g44_optimistic(&h->device,h->plans.by_m,draft,count,out,delivered,replays,&mail)){
         fprintf(stderr,"Gen3 MTP failed at SEQ_POS=%u STATUS=0x%08x ERROR=%u\n",
@@ -170,7 +187,7 @@ static int hw_reset(void *ctx)
     struct hardware *h=ctx;
     struct linux_io *io=&h->io;
     if(drained(h) || h->device.poisoned || read_reg(io,G44_ERROR)) return -1;
-    if(clear_state(io)) return -1;
+    if(clear_state(io) || (h->official.enabled && official_clear(&h->official))) return -1;
     write_reg(io,G44_SEQ,0);
     write_reg(io,G44_CONTEXT,0);
     h->device.position=0;
@@ -188,13 +205,14 @@ static int hw_begin(void *ctx,const uint8_t *s,size_t n,unsigned prefill)
     for(unsigned i=0;i<6;i++) for(unsigned j=0;j<4;j++)
         h->before[i][j]=read_reg(&h->io,G44_COUNTERS+16*i+4*j);
     h->wall=0;
+    h->official.cycles=0;
     return 0;
 }
 
 static void hw_measure(void *ctx,struct chat_stats *s)
 {
     struct hardware *h=ctx;
-    s->wall=h->wall;
+    s->wall=h->wall+h->official.cycles;
     s->error=read_reg(&h->io,G44_ERROR);
     /* HP max-in-flight registers are reset-domain high-water marks. The FPGA
      * counter-clear command does not reset them. The other 21 are counters. */
@@ -275,6 +293,19 @@ static int mock_batch(void *ctx,uint32_t token,const uint32_t *draft,unsigned co
     return 0;
 }
 
+static int mock_official_batch(void *ctx,uint32_t token,const uint32_t *draft,unsigned count,
+                               uint32_t out[4],unsigned *delivered,unsigned *replays)
+{
+    (void)draft;
+    if(count!=1 || mock_step(ctx,token,&out[0])) return -1;
+    *delivered=1;
+    *replays=0;
+    if(out[0]==CHAT_EOS || out[0]==CHAT_IM_END) return 0;
+    if(mock_step(ctx,out[0],&out[1])) return -1;
+    *delivered=2;
+    return 0;
+}
+
 static int mock_reset(void *ctx)
 {
     struct mock *m=ctx;
@@ -342,6 +373,7 @@ static int chat_args(int argc,char **argv,struct chat_options *o)
         else if(!strcmp(arg,"--bond-uio")) o->hw.bond=v;
         else if(!strcmp(arg,"--cbuf") || !strcmp(arg,"--cbuf-dev")) o->hw.pool=v;
         else if(!strcmp(arg,"--program")) o->hw.program=v;
+        else if(!strcmp(arg,"--official-mtp-dir")) o->hw.official_dir=v;
         else if(!strcmp(arg,"--tcm")) o->hw.tcm=v;
         else if(!strcmp(arg,"--w4")) o->hw.w4=v;
         else if(!strcmp(arg,"--meta")) o->hw.meta=v;
@@ -415,7 +447,7 @@ static void usage(FILE *out)
           "          --program G3MC --tcm TCM --w4 W4 --meta SCALE_ZP --aux AUX\n"
           "          [--model 0.8B|2B] [--max-ctx 128|512|1024|2048] [--timeout-cycles N]\n"
           "          [--prefill-chunk auto|1|2|4]\n"
-          "          [--mtp 1|2|3|4] [--draft auto|ngram|mtp|off] [--p5m2-build ID]\n"
+          "          [--mtp 1|2|3|4] [--draft auto|ngram|mtp|off] [--p5m2-build ID] [--official-mtp-dir DIRECTORY]\n"
           "          Start with --mock to run without a board.\n",out);
 }
 
@@ -451,23 +483,19 @@ int main(int argc,char **argv)
     const char *q=getenv("CHAT_ORACLE_QUERY"),*r=getenv("CHAT_ORACLE_REPLY");
     if(q && r){
         struct oracle oracle={fdopen(atoi(q),"w"),fdopen(atoi(r),"r")};
-        api=(struct chat_backend){&oracle,oracle_step,oracle_reset,oracle_begin,oracle_measure,0,mock_ctx,supported_mtp(o.hw.mtp,G44_CAP_MTP,o.hw.draft),g44_prefill_limit(o.hw.prefill_chunk,G44_CAP_MTP),o.hw.draft==DRAFT_AUTO,oracle_batch,oracle_prefill};
+        api=(struct chat_backend){&oracle,oracle_step,oracle_reset,oracle_begin,oracle_measure,0,mock_ctx,supported_mtp(o.hw.mtp,G44_CAP_MTP,o.hw.draft),g44_prefill_limit(o.hw.prefill_chunk,G44_CAP_MTP),o.hw.draft==DRAFT_AUTO,oracle_batch,oracle_prefill,0};
         rc=!oracle.query || !oracle.reply ? -1:chat_session(&bpe,&api,stdin,stdout,o.max_new,o.think,o.mode);
         if(oracle.query) fclose(oracle.query);
         if(oracle.reply) fclose(oracle.reply);
     }else
 #endif
     if(o.mock){
-        if(o.hw.mtp>1 && o.hw.draft==DRAFT_MTP){
-            fputs("Official online MTP is unavailable in this kit.\n",stderr);
-            chat_bpe_close(&bpe);
-            return 2;
-        }
+        const int mock_official=o.hw.mtp==2 && o.hw.draft==DRAFT_MTP;
         api=(struct chat_backend){&m,mock_step,mock_reset,mock_begin,mock_measure,mock_pool(&o,mock_ctx),mock_ctx,
-                                  supported_mtp(o.hw.mtp,G44_CAP_MTP,o.hw.draft),g44_prefill_limit(o.hw.prefill_chunk,G44_CAP_MTP),o.hw.draft==DRAFT_AUTO,mock_batch,mock_prefill};
+                                  supported_mtp(o.hw.mtp,G44_CAP_MTP,o.hw.draft),g44_prefill_limit(o.hw.prefill_chunk,G44_CAP_MTP),o.hw.draft==DRAFT_AUTO,mock_official?mock_official_batch:mock_batch,mock_prefill,mock_official};
         rc=chat_session(&bpe,&api,stdin,stdout,o.max_new,o.think,o.mode);
     }else{
-        api=(struct chat_backend){&h,hw_step,hw_reset,hw_begin,hw_measure,0,0,1,1,0,hw_batch,hw_prefill};
+        api=(struct chat_backend){&h,hw_step,hw_reset,hw_begin,hw_measure,0,0,1,1,0,hw_batch,hw_prefill,0};
         rc=hw_open(&h,&api,&o);
         if(!rc) rc=chat_session(&bpe,&api,stdin,stdout,o.max_new,o.think,o.mode);
         if(hw_close(&h)) rc=-1;
