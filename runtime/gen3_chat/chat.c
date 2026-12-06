@@ -5,7 +5,6 @@
 #include <string.h>
 #include <time.h>
 
-#define CHAT_CONTEXT 128u
 #define INPUT_BYTES 16384u
 
 struct app {
@@ -58,7 +57,7 @@ static int prompt_tokens(struct app *a,const uint8_t *input,size_t len,uint32_t 
     *n=0;
     for(unsigned i=a->pos?0u:1u;i<(a->think?4u:5u);i++){
         size_t written;
-        const int rc=chat_bpe_encode(a->bpe,chunks[i],sizes[i],i!=2,ids+*n,CHAT_CONTEXT-*n,&written);
+        const int rc=chat_bpe_encode(a->bpe,chunks[i],sizes[i],i!=2,ids+*n,a->backend->limit-*n,&written);
         if(rc) return rc;
         *n+=written;
     }
@@ -85,7 +84,7 @@ static int telemetry(struct app *a,unsigned tokens,double prefill,double decode)
 
 static int turn(struct app *a,const uint8_t *s,size_t len)
 {
-    uint32_t ids[CHAT_CONTEXT],next=CHAT_EOS;
+    uint32_t ids[CHAT_MAX_CONTEXT],next=CHAT_EOS;
     size_t n=0;
     const int encoded=prompt_tokens(a,s,len,ids,&n);
     if(encoded<0) return -1;
@@ -126,7 +125,7 @@ static int turn(struct app *a,const uint8_t *s,size_t len)
 int chat_session(const struct chat_bpe *bpe,struct chat_backend *backend,FILE *in,FILE *out,
                  unsigned max_new,int think,const char *mode)
 {
-    if(!backend->limit || backend->limit>CHAT_CONTEXT || !max_new || max_new>CHAT_CONTEXT)
+    if(!chat_context_supported(backend->limit) || !max_new || max_new>CHAT_MAX_NEW)
         return -1;
     struct app a={bpe,backend,out,0,max_new,think,mode};
     for(;;){

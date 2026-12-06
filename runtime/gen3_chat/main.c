@@ -8,7 +8,7 @@
 struct chat_options {
     struct options hw;
     const char *tokenizer,*mode;
-    unsigned max_new;
+    unsigned max_new,max_ctx,hidden;
     int think,mock;
 };
 
@@ -55,6 +55,15 @@ static int hw_open(struct hardware *h,struct chat_backend *backend,const struct 
     const struct options *v=&o->hw;
     struct linux_io *io=&h->io;
     *io=(struct linux_io){.control={.fd=-1},.pool={.fd=-1},.bond={.fd=-1},.cached=1};
+    uint8_t header[64];
+    if(aux_header(v->aux,header) || !chat_context_supported(le32(header+44)) ||
+       (o->max_ctx && o->max_ctx!=le32(header+44)) ||
+       (o->hidden && o->hidden!=le32(header+16))){
+        fputs("Unsupported Gen3 chat model or context in auxiliary header\n",stderr);
+        return -1;
+    }
+    const uint32_t hidden=le32(header+16);
+    const char *pool=v->pool?v->pool:hidden==2048?VALENCE_CBUF_HIGH_PATH:VALENCE_CBUF_DEV_PATH;
     struct g44_span regions[G44_REGIONS]={{0,0}};
     struct g44_io api={io,read_reg,write_reg,wait_poll,stage};
     size_t bytes,tcm_size;
@@ -79,12 +88,12 @@ static int hw_open(struct hardware *h,struct chat_backend *backend,const struct 
         fputs("Gen3 program, TCM binding, capability or plan mode mismatch\n",stderr);
         return -1;
     }
-    if(open_map(&io->pool,v->pool,1) || open_map(&io->bond,v->bond,0) ||
+    if(open_map(&io->pool,pool,1) || open_map(&io->bond,v->bond,0) ||
        io->bond.size<0x100000 || span_overlap(&io->bond,&io->control) ||
        span_overlap(&io->pool,&io->control) || span_overlap(&io->pool,&io->bond) ||
-       arrange(io,v,regions) || io->hidden!=1024 || validate_weights(io,&h->program) ||
+       arrange(io,v,regions) || io->hidden!=hidden || io->max_ctx!=le32(header+44) || validate_weights(io,&h->program) ||
        g44_open(&h->device,&api,regions,io->hidden,io->max_ctx,v->timeout_cycles,v->poll_limit,0)){
-        fputs("Gen3 physical pool, Bond UIO or 0.8B model check failed\n",stderr);
+        fputs("Gen3 physical pool, Bond UIO or model check failed\n",stderr);
         return -1;
     }
     h->attached=1;
@@ -94,7 +103,7 @@ static int hw_open(struct hardware *h,struct chat_backend *backend,const struct 
         tcm[0x3b20+i]=(uint8_t)(v->timeout_cycles>>(8*i));
     }
     if(g44_load_tcm(&h->device,tcm,sizeof(tcm))) return -1;
-    backend->limit=io->max_ctx<128?io->max_ctx:128;
+    backend->limit=io->max_ctx;
     for(unsigned i=0;i<G44_REGIONS;i++){
         const uint64_t end=io->offset[i]+io->size[i];
         if(end>backend->pool_bytes) backend->pool_bytes=end;
@@ -124,10 +133,7 @@ static int hw_reset(void *ctx)
     struct hardware *h=ctx;
     struct linux_io *io=&h->io;
     if(drained(h) || h->device.poisoned || read_reg(io,G44_ERROR)) return -1;
-    for(unsigned i=G44_STATE0;i<=G44_KV1;i++){
-        memset((uint8_t *)io->pool.mem+io->offset[i],0,(size_t)io->size[i]);
-        if(sync_pool(io,io->offset[i],io->size[i],0)) return -1;
-    }
+    if(clear_state(io)) return -1;
     write_reg(io,G44_SEQ,0);
     write_reg(io,G44_CONTEXT,0);
     h->device.position=0;
@@ -245,7 +251,7 @@ static void oracle_measure(void *c,struct chat_stats *s) { (void)c;(void)s; }
 
 static int chat_args(int argc,char **argv,struct chat_options *o)
 {
-    *o=(struct chat_options){.hw={.uio="/dev/uio6",.bond="/dev/uio1",.pool=VALENCE_CBUF_DEV_PATH,
+    *o=(struct chat_options){.hw={.uio="/dev/uio6",.bond="/dev/uio1",
         .timeout_cycles=50000000,.poll_limit=40000},.mode="single",.max_new=64};
     for(int i=1;i<argc;i++){
         const char *arg=argv[i];
@@ -254,7 +260,7 @@ static int chat_args(int argc,char **argv,struct chat_options *o)
         const char *v=argv[++i];
         if(!strcmp(arg,"--uio")) o->hw.uio=v;
         else if(!strcmp(arg,"--bond-uio")) o->hw.bond=v;
-        else if(!strcmp(arg,"--cbuf")) o->hw.pool=v;
+        else if(!strcmp(arg,"--cbuf") || !strcmp(arg,"--cbuf-dev")) o->hw.pool=v;
         else if(!strcmp(arg,"--program")) o->hw.program=v;
         else if(!strcmp(arg,"--tcm")) o->hw.tcm=v;
         else if(!strcmp(arg,"--w4")) o->hw.w4=v;
@@ -264,9 +270,21 @@ static int chat_args(int argc,char **argv,struct chat_options *o)
         else if(!strcmp(arg,"--plan-mode") && (!strcmp(v,"single") || !strcmp(v,"dual"))) o->mode=v;
         else if(!strcmp(arg,"--think") && (!strcmp(v,"on") || !strcmp(v,"off"))) o->think=!strcmp(v,"on");
         else if(!strcmp(arg,"--mode") && !strcmp(v,"chat")) continue;
-        else if(!strcmp(arg,"--max-new-tokens")){
+        else if(!strcmp(arg,"--model")){
+            if(!strcmp(v,"0.8B")) o->hidden=1024;
+            else if(!strcmp(v,"2B")) o->hidden=2048;
+            else return -1;
+        }else if(!strcmp(arg,"--max-ctx")){
+            uint64_t ctx;
+            if(number(v,&ctx) || ctx>CHAT_MAX_CONTEXT || !chat_context_supported((unsigned)ctx)) return -1;
+            o->max_ctx=(unsigned)ctx;
+        }else if(!strcmp(arg,"--timeout-cycles")){
+            uint64_t cycles;
+            if(number(v,&cycles) || !cycles || cycles>UINT32_MAX) return -1;
+            o->hw.timeout_cycles=(uint32_t)cycles;
+        }else if(!strcmp(arg,"--max-new-tokens")){
             uint64_t n;
-            if(number(v,&n) || !n || n>128) return -1;
+            if(number(v,&n) || !n || n>CHAT_MAX_NEW) return -1;
             o->max_new=(unsigned)n;
         }else return -1;
     }
@@ -292,11 +310,19 @@ static int default_tokenizer(char *path,size_t cap)
     return n<0 || (size_t)n>=cap ? -1:0;
 }
 
+static uint64_t mock_pool(const struct chat_options *o,unsigned ctx)
+{
+    const uint64_t models=o->hidden==2048 ? UINT64_C(1089515520) : UINT64_C(458743808);
+    uint64_t kv=((uint64_t)6*ctx*KV_RECORD+4095)&~UINT64_C(4095);
+    return models+2*kv;
+}
+
 static void usage(FILE *out)
 {
     fputs("gen3-chat --mode chat [--plan-mode single|dual] [--think off|on] [--max-new-tokens N]\n"
           "          [--mock] [--tokenizer FILE] [--uio DEVICE --bond-uio DEVICE --cbuf DEVICE]\n"
           "          --program G3MC --tcm TCM --w4 W4 --meta SCALE_ZP --aux AUX\n"
+          "          [--model 0.8B|2B] [--max-ctx 128|512|1024|2048] [--timeout-cycles N]\n"
           "          Start with --mock to run without a board.\n",out);
 }
 
@@ -327,18 +353,19 @@ int main(int argc,char **argv)
     struct mock m={.bpe=&bpe};
     struct chat_backend api={0};
     int rc;
+    const unsigned mock_ctx=o.max_ctx?o.max_ctx:128u;
 #ifdef CHAT_TEST_BACKEND
     const char *q=getenv("CHAT_ORACLE_QUERY"),*r=getenv("CHAT_ORACLE_REPLY");
     if(q && r){
         struct oracle oracle={fdopen(atoi(q),"w"),fdopen(atoi(r),"r")};
-        api=(struct chat_backend){&oracle,oracle_step,oracle_reset,oracle_begin,oracle_measure,0,128};
+        api=(struct chat_backend){&oracle,oracle_step,oracle_reset,oracle_begin,oracle_measure,0,mock_ctx};
         rc=!oracle.query || !oracle.reply ? -1:chat_session(&bpe,&api,stdin,stdout,o.max_new,o.think,o.mode);
         if(oracle.query) fclose(oracle.query);
         if(oracle.reply) fclose(oracle.reply);
     }else
 #endif
     if(o.mock){
-        api=(struct chat_backend){&m,mock_step,mock_reset,mock_begin,mock_measure,460414976,128};
+        api=(struct chat_backend){&m,mock_step,mock_reset,mock_begin,mock_measure,mock_pool(&o,mock_ctx),mock_ctx};
         rc=chat_session(&bpe,&api,stdin,stdout,o.max_new,o.think,o.mode);
     }else{
         api=(struct chat_backend){&h,hw_step,hw_reset,hw_begin,hw_measure,0,0};

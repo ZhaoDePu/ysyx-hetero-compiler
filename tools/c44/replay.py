@@ -64,7 +64,7 @@ def load_library(path):
 
 
 class MMIO:
-    def __init__(self, lib, hidden, token, pos, evaluate, commit):
+    def __init__(self, lib, hidden, token, pos, evaluate, commit, *, max_ctx=128, base_hi=4, regions=None):
         self.regs={0:0x5a313547,4:0x30002,8:0xfff,0x14:33}
         self.tcm=bytearray(16384)
         self.starts=self.swaps=0
@@ -77,9 +77,13 @@ class MMIO:
         self.pos=pos
         self.io=IO(None,Read(self.read),Write(self.write),Pause(self.tick),Stage(self.stage))
         self.dev=Board()
-        sizes=[0x10000000,0x2000000,0x400000,0x1400000,0x1400000,0xe0000,0xe0000,0]
-        spans=(Span*8)(*(Span(0x400000000+i*0x10000000,n) if n else Span(0,0) for i,n in enumerate(sizes)))
-        if lib.g44_open(ct.byref(self.dev),ct.byref(self.io),spans,hidden,128,50000000,32,token):
+        kv_size = (6*max_ctx*1088+4095)//4096*4096
+        sizes=[0x10000000,0x2000000,0x400000,0x1400000,0x1400000,kv_size,kv_size,0]
+        if regions is None:
+            regions=[((base_hi<<32)+i*0x10000000,n) if n else (0,0) for i,n in enumerate(sizes)]
+        self.regions=regions
+        spans=(Span*8)(*(Span(*row) for row in regions))
+        if lib.g44_open(ct.byref(self.dev),ct.byref(self.io),spans,hidden,max_ctx,50000000,32,token):
             raise ValueError("model attach")
         self.dev.position=pos
 
@@ -121,9 +125,12 @@ class MMIO:
                 or self.regs[0x20]!=self.pos or self.regs[0x24]!=self.pos
                 or (prefix==0)!=(self.stage_bank==2)):
                 raise ValueError("MMIO/program mismatch")
-            for i in range(7):
-                if self.regs[0x44+i*8]!=4:
-                    raise ValueError("base high word missing")
+            bank=self.stage_bank if prefix else self.dev.bank
+            ordering=(0,1,2,3+bank,4-bank,5+bank,6-bank,7)
+            for i,j in enumerate(ordering):
+                addr=self.regs[0x40+i*8]|self.regs[0x44+i*8]<<32
+                if addr!=self.regions[j][0]:
+                    raise ValueError("incorrect DDR base binding")
             if any(d.k!=self.pos+1 for d in commands if d.opcode==4):
                 raise ValueError("dynamic logical GQA context")
             scores,self.proposed=self.evaluate(commands,self.inputs,prefix)

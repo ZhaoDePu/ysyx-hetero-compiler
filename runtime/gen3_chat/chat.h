@@ -4,6 +4,9 @@
 #include "bpe.h"
 #include <stdio.h>
 
+#define CHAT_MAX_CONTEXT 2048u
+#define CHAT_MAX_NEW 1024u
+
 struct chat_stats {
     uint64_t wall, dma_bytes;
     uint32_t counters[6][4], error;
@@ -18,6 +21,11 @@ struct chat_backend {
     uint64_t pool_bytes;
     unsigned limit;
 };
+
+static inline int chat_context_supported(unsigned ctx)
+{
+    return ctx==128u || ctx==512u || ctx==1024u || ctx==2048u;
+}
 
 int chat_session(const struct chat_bpe *, struct chat_backend *, FILE *, FILE *,
                  unsigned max_new, int think, const char *mode);
