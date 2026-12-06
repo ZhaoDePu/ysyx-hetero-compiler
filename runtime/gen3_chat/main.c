@@ -79,6 +79,8 @@ static int hw_open(struct hardware *h,struct chat_backend *backend,const struct 
     }
     const uint32_t caps=read_reg(io,G44_CAPS);
     const unsigned mtp=supported_mtp(v->mtp,caps,v->draft);
+    const unsigned prefill=g44_prefill_limit(v->prefill_chunk,caps);
+    const unsigned plan_m=prefill>mtp?prefill:mtp;
     if(mtp>1 && v->draft==DRAFT_MTP){
         fputs("Official online MTP is unavailable in this kit; select auto or ngram.\n",stderr);
         return -1;
@@ -86,7 +88,7 @@ static int hw_open(struct hardware *h,struct chat_backend *backend,const struct 
     if(read_file(v->program,h->image,sizeof(h->image),&bytes) ||
        g44_parse(&h->program,h->image,bytes,caps) || h->program.m!=1 ||
        h->program.flags!=(unsigned)!strcmp(o->mode,"dual") ||
-       load_mtp_plans(&h->plans,&h->program,v->program,mtp,caps) ||
+       load_mtp_plans(&h->plans,&h->program,v->program,plan_m,caps) ||
        read_file(v->tcm,tcm,sizeof(tcm),&tcm_size) || tcm_size!=sizeof(tcm) ||
        le32(tcm+0x3b00)!=0x32424e47 || le32(tcm+0x3b04)!=BOARD_BASE ||
        le32(tcm+0x3b08)!=BOARD_BASE+G44_CTRL || le32(tcm+0x3b0c)!=BOARD_BASE+G44_STATUS ||
@@ -104,7 +106,7 @@ static int hw_open(struct hardware *h,struct chat_backend *backend,const struct 
         return -1;
     }
     h->attached=1;
-    const uint32_t need=63u|((h->program.flags&1u)?1u<<11:0)|(mtp>1?G44_CAP_MTP:0);
+    const uint32_t need=63u|((h->program.flags&1u)?1u<<11:0)|(plan_m>1?G44_CAP_MTP:0);
     for(unsigned i=0;i<4;i++){
         tcm[0x3b1c+i]=(uint8_t)(need>>(8*i));
         tcm[0x3b20+i]=(uint8_t)(v->timeout_cycles>>(8*i));
@@ -112,6 +114,7 @@ static int hw_open(struct hardware *h,struct chat_backend *backend,const struct 
     if(g44_load_tcm(&h->device,tcm,sizeof(tcm))) return -1;
     backend->limit=io->max_ctx;
     backend->mtp=mtp;
+    backend->prefill_chunk=prefill;
     backend->tune_mtp=v->draft==DRAFT_AUTO;
     for(unsigned i=0;i<G44_REGIONS;i++){
         const uint64_t end=io->offset[i]+io->size[i];
@@ -134,6 +137,19 @@ static int hw_step(void *ctx,uint32_t token,uint32_t *next)
     }
     h->wall+=m.cycles;
     *next=out[0];
+    return 0;
+}
+
+static int hw_prefill(void *ctx,const uint32_t *tokens,unsigned slots,uint32_t *next)
+{
+    struct hardware *h=ctx;
+    struct g44_mail mail;
+    if(interrupted || g44_prefill(&h->device,h->plans.by_m[slots],tokens,next,&mail)){
+        fprintf(stderr,"Gen3 prefill failed at SEQ_POS=%u slots=%u STATUS=0x%08x ERROR=%u\n",
+                h->device.position,slots,read_reg(&h->io,G44_STATUS),read_reg(&h->io,G44_ERROR));
+        return -1;
+    }
+    h->wall+=mail.cycles;
     return 0;
 }
 
@@ -240,6 +256,12 @@ static int mock_step(void *ctx,uint32_t token,uint32_t *next)
     return 0;
 }
 
+static int mock_prefill(void *ctx,const uint32_t *tokens,unsigned slots,uint32_t *next)
+{
+    for(unsigned i=0;i<slots;i++) if(mock_step(ctx,tokens[i],next)) return -1;
+    return 0;
+}
+
 static int mock_batch(void *ctx,uint32_t token,const uint32_t *draft,unsigned count,
                       uint32_t out[4],unsigned *delivered,unsigned *replays)
 {
@@ -279,6 +301,15 @@ static int oracle_step(void *c,uint32_t id,uint32_t *next)
     return fprintf(o->query,"S %u\n",id)<0 || fflush(o->query) ||
            fscanf(o->reply,"%" SCNu32,next)!=1 ? -1:0;
 }
+static int oracle_prefill(void *ctx,const uint32_t *tokens,unsigned slots,uint32_t *next)
+{
+    struct oracle *o=ctx;
+    if(fprintf(o->query,"P %u",slots)<0) return -1;
+    for(unsigned i=0;i<slots;i++) if(fprintf(o->query," %u",tokens[i])<0) return -1;
+    return fputc('\n',o->query)==EOF || fflush(o->query) ||
+           fscanf(o->reply,"%" SCNu32,next)!=1 ? -1:0;
+}
+
 static int oracle_batch(void *c,uint32_t token,const uint32_t *draft,unsigned count,
                         uint32_t out[4],unsigned *delivered,unsigned *replays)
 {
@@ -322,7 +353,9 @@ static int chat_args(int argc,char **argv,struct chat_options *o)
         else if(!strcmp(arg,"--plan-mode") && (!strcmp(v,"single") || !strcmp(v,"dual"))) o->mode=v;
         else if(!strcmp(arg,"--think") && (!strcmp(v,"on") || !strcmp(v,"off"))) o->think=!strcmp(v,"on");
         else if(!strcmp(arg,"--draft")){ if(draft_parse(v,&o->hw.draft)) return -1; }
-        else if(!strcmp(arg,"--mtp")){
+        else if(!strcmp(arg,"--prefill-chunk")){
+            if(g44_prefill_option(v,&o->hw.prefill_chunk)) return -1;
+        }else if(!strcmp(arg,"--mtp")){
             uint64_t n;
             if(number(v,&n) || n<1 || n>4) return -1;
             o->hw.mtp=(unsigned)n;
@@ -380,6 +413,7 @@ static void usage(FILE *out)
           "          [--mock] [--tokenizer FILE] [--uio DEVICE --bond-uio DEVICE --cbuf DEVICE]\n"
           "          --program G3MC --tcm TCM --w4 W4 --meta SCALE_ZP --aux AUX\n"
           "          [--model 0.8B|2B] [--max-ctx 128|512|1024|2048] [--timeout-cycles N]\n"
+          "          [--prefill-chunk auto|1|2|4]\n"
           "          [--mtp 1|2|3|4] [--draft auto|ngram|mtp|off]\n"
           "          Start with --mock to run without a board.\n",out);
 }
@@ -416,7 +450,7 @@ int main(int argc,char **argv)
     const char *q=getenv("CHAT_ORACLE_QUERY"),*r=getenv("CHAT_ORACLE_REPLY");
     if(q && r){
         struct oracle oracle={fdopen(atoi(q),"w"),fdopen(atoi(r),"r")};
-        api=(struct chat_backend){&oracle,oracle_step,oracle_reset,oracle_begin,oracle_measure,0,mock_ctx,supported_mtp(o.hw.mtp,G44_CAP_MTP,o.hw.draft),o.hw.draft==DRAFT_AUTO,oracle_batch};
+        api=(struct chat_backend){&oracle,oracle_step,oracle_reset,oracle_begin,oracle_measure,0,mock_ctx,supported_mtp(o.hw.mtp,G44_CAP_MTP,o.hw.draft),g44_prefill_limit(o.hw.prefill_chunk,G44_CAP_MTP),o.hw.draft==DRAFT_AUTO,oracle_batch,oracle_prefill};
         rc=!oracle.query || !oracle.reply ? -1:chat_session(&bpe,&api,stdin,stdout,o.max_new,o.think,o.mode);
         if(oracle.query) fclose(oracle.query);
         if(oracle.reply) fclose(oracle.reply);
@@ -429,10 +463,10 @@ int main(int argc,char **argv)
             return 2;
         }
         api=(struct chat_backend){&m,mock_step,mock_reset,mock_begin,mock_measure,mock_pool(&o,mock_ctx),mock_ctx,
-                                  supported_mtp(o.hw.mtp,G44_CAP_MTP,o.hw.draft),o.hw.draft==DRAFT_AUTO,mock_batch};
+                                  supported_mtp(o.hw.mtp,G44_CAP_MTP,o.hw.draft),g44_prefill_limit(o.hw.prefill_chunk,G44_CAP_MTP),o.hw.draft==DRAFT_AUTO,mock_batch,mock_prefill};
         rc=chat_session(&bpe,&api,stdin,stdout,o.max_new,o.think,o.mode);
     }else{
-        api=(struct chat_backend){&h,hw_step,hw_reset,hw_begin,hw_measure,0,0,1,0,hw_batch};
+        api=(struct chat_backend){&h,hw_step,hw_reset,hw_begin,hw_measure,0,0,1,1,0,hw_batch,hw_prefill};
         rc=hw_open(&h,&api,&o);
         if(!rc) rc=chat_session(&bpe,&api,stdin,stdout,o.max_new,o.think,o.mode);
         if(hw_close(&h)) rc=-1;

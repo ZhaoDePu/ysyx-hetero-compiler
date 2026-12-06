@@ -38,7 +38,8 @@ struct options {
     const char *uio,*bond,*pool,*program,*tcm,*w4,*meta,*aux,*fp16,*drafts,*input;
     uint32_t token,steps,cap_probe,reset_counters,timeout_cycles,poll_limit;
     double mhz;
-    unsigned mtp;
+    unsigned mtp,prefill_chunk;
+    const char *prompt_tokens;
     enum draft_mode draft;
 };
 
@@ -539,8 +540,13 @@ static int args(int argc,char **argv,struct options *o)
         else if(!strcmp(k,"--aux")) target=&o->aux;
         else if(!strcmp(k,"--two-stage-fp16")) target=&o->fp16;
         else if(!strcmp(k,"--drafts")) target=&o->drafts;
+        else if(!strcmp(k,"--prompt-tokens")) target=&o->prompt_tokens;
         else if(!strcmp(k,"--input")) target=&o->input;
         if(target) {*target=v;continue;}
+        if(!strcmp(k,"--prefill-chunk")){
+            if(g44_prefill_option(v,&o->prefill_chunk)) return -1;
+            continue;
+        }
         if(!strcmp(k,"--draft")){ if(draft_parse(v,&o->draft)) return -1; continue; }
         if(!strcmp(k,"--freq-mhz")){
             char *end;
@@ -559,7 +565,40 @@ static int args(int argc,char **argv,struct options *o)
     }
     if(o->cap_probe) return 0;
     return (!o->program || !o->tcm || !o->w4 || !o->meta || !o->aux || !o->bond ||
-            !o->steps || o->token>=G3_VOCAB || (o->input && (o->drafts || o->steps!=1)))?-1:0;
+            !o->steps || o->token>=G3_VOCAB || (o->input && (o->drafts || o->prompt_tokens || o->steps!=1)))?-1:0;
+}
+
+static int board_prefill(struct g44_board *board,struct mtp_plans *plans,
+                         const char *path,unsigned maximum,uint32_t history[2048],size_t *used)
+{
+    FILE *f=fopen(path,"r");
+    if(!f) return -1;
+    unsigned count=0;
+    int status;
+    char field[64];
+    while((status=fscanf(f,"%63s",field))==1){
+        uint64_t id;
+        if(number(field,&id) || id>=G3_VOCAB || count>=board->max_ctx || count>=2048){
+            fclose(f);
+            return -1;
+        }
+        history[count++]=(uint32_t)id;
+    }
+    const int bad=ferror(f);
+    if(fclose(f) || bad || status!=EOF || !count || count>=board->max_ctx) return -1;
+    unsigned starts=0;
+    for(unsigned pos=0;pos<count;){
+        const unsigned slots=g44_prefill_slots(maximum,count-pos);
+        struct g44_mail mail;
+        uint32_t next;
+        if(interrupted || g44_prefill(board,plans->by_m[slots],history+pos,&next,&mail)) return -1;
+        pos+=slots;
+        starts++;
+    }
+    *used=count;
+    printf("prefill_chunk=%u prefill_tokens=%u prefill_starts=%u prefill_next_token_id=%u\n",
+           maximum,count,starts,board->next);
+    return 0;
 }
 
 int main(int argc,char **argv)
@@ -569,6 +608,7 @@ int main(int argc,char **argv)
         fputs("usage: gen3-board --probe [--uio /dev/uio1]\n"
               "       gen3-board --bond-uio DEVICE --program G3MC --tcm TCM --w4 W4 --meta META --aux AUX\n"
               "       [--cbuf-dev DEVICE | --pool-uio DEVICE] [--token ID --steps N] [--drafts FILE]\n"
+              "       [--prompt-tokens FILE --prefill-chunk auto|1|2|4]\n"
               "       [--mtp 1|2|3|4] [--draft auto|ngram|mtp|off]\n"
               "       [--two-stage-fp16 FILE] [--freq-mhz MHZ] [--reset-counters] [--input HIDDEN]\n",stderr);
         return 2;
@@ -596,6 +636,8 @@ int main(int argc,char **argv)
     }
     const uint32_t caps=read_reg(&io,G44_CAPS);
     const unsigned active_m=supported_mtp(o.mtp,caps,o.draft);
+    const unsigned prefill=o.prompt_tokens?g44_prefill_limit(o.prefill_chunk,caps):1;
+    const unsigned plan_m=prefill>active_m?prefill:active_m;
     if(active_m>1 && o.draft==DRAFT_MTP && !o.drafts){
         fputs("Official online MTP is unavailable; use --drafts or select ngram.\n",stderr);
         goto out;
@@ -611,8 +653,8 @@ int main(int argc,char **argv)
     if(o.cap_probe) {result=0;goto out;}
     if((read_reg(&io,G44_STATUS)&(G44_IDLE|G44_RUNNING|G44_ALL_B))!=(G44_IDLE|G44_ALL_B) ||
        read_file(o.program,raw,sizeof(raw),&bytes) || g44_parse(&program,raw,bytes,caps) ||
-       (!!(program.flags&2u)!=!!o.fp16) || (o.mtp ? program.m!=1 : ((program.m>1)!=!!o.drafts)) ||
-       load_mtp_plans(&plans,&program,o.program,active_m,caps) ||
+       (!!(program.flags&2u)!=!!o.fp16) || ((o.mtp || o.prompt_tokens) ? program.m!=1 : ((program.m>1)!=!!o.drafts)) ||
+       load_mtp_plans(&plans,&program,o.program,plan_m,caps) ||
        read_file(o.tcm,tcm,sizeof(tcm),&tcm_size) || tcm_size!=sizeof(tcm) ||
        le32(tcm+0x3b00)!=0x32424e47 || le32(tcm+0x3b04)!=BOARD_BASE ||
        le32(tcm+0x3b08)!=BOARD_BASE+G44_CTRL || le32(tcm+0x3b0c)!=BOARD_BASE+G44_STATUS ||
@@ -634,7 +676,7 @@ int main(int argc,char **argv)
     }
     if(o.drafts && !(drafts=fopen(o.drafts,"r"))) goto out;
     const uint32_t need=63u|((program.flags&1u)?1u<<11:0)|((program.flags&2u)?1u<<6:0)|
-                          ((program.flags&4u)||active_m>1?G44_CAP_MTP:0);
+                          ((program.flags&4u)||plan_m>1?G44_CAP_MTP:0);
     /* Keep the loaded §9 binding in sync with the selected §5 image. */
     for(unsigned i=0;i<4;i++){
         tcm[0x3b1c+i]=(uint8_t)(need>>(8*i));
@@ -644,6 +686,10 @@ int main(int argc,char **argv)
     if(o.reset_counters) write_reg(&io,G44_CTRL,G44_RESET);
     uint32_t history[2048];
     size_t used=0;
+    if(o.prompt_tokens && board_prefill(&board,&plans,o.prompt_tokens,prefill,history,&used)){
+        fputs("Prompt prefill failed (parse, context or hardware).\n",stderr);
+        goto out;
+    }
     uint64_t single_cycles=0,batch_cycles=0,batch_tokens=0;
     int pause_ngram=0;
     for(uint32_t i=0;i<o.steps;i++){

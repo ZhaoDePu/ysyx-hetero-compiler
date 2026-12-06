@@ -20,9 +20,10 @@ struct chat_backend {
     void (*measure)(void *, struct chat_stats *);
     uint64_t pool_bytes;
     unsigned limit;
-    unsigned mtp;
+    unsigned mtp,prefill_chunk;
     int tune_mtp;
     int (*batch)(void *,uint32_t,const uint32_t *,unsigned,uint32_t[4],unsigned *,unsigned *);
+    int (*prefill)(void *,const uint32_t *,unsigned,uint32_t *);
 };
 
 static inline int chat_context_supported(unsigned ctx)

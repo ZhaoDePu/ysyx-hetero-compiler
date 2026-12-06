@@ -51,6 +51,10 @@ int g44_case(struct g44_board *,struct g3_program *,const uint32_t *,unsigned,un
              struct g44_mail *);
 int g44_step(struct g44_board *,struct g3_program *,const uint32_t *,unsigned,
              uint32_t[4],unsigned *,struct g44_mail *);
+int g44_prefill(struct g44_board *,struct g3_program *,const uint32_t *,uint32_t *,struct g44_mail *);
+unsigned g44_prefill_slots(unsigned maximum,unsigned remaining);
+int g44_prefill_option(const char *,unsigned *);
+unsigned g44_prefill_limit(unsigned requested,uint32_t caps);
 /* plans are indexed by actual active slot count (1..4). */
 int g44_optimistic(struct g44_board *,struct g3_program *const plans[5],const uint32_t *,unsigned,
                    uint32_t[4],unsigned *,unsigned *,struct g44_mail *);

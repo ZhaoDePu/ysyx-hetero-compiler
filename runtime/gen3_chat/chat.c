@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "chat.h"
 #include "../gen3_v32/draft.h"
+#include "../gen3_v32/board.h"
 
 #include <inttypes.h>
 #include <string.h>
@@ -86,6 +87,8 @@ static int telemetry(struct app *a,unsigned tokens,double prefill,double decode)
        fprintf(a->out," mtp_m=%u mtp_draft=ngram mtp_rounds=%u mtp_accepted=%u mtp_tau=%.2f mtp_replays=%u",
                a->backend->mtp,a->rounds,a->accepted,
                a->rounds?(double)a->accepted/a->rounds:0.0,a->replays)<0) return -1;
+    if(a->backend->prefill_chunk>1 &&
+       fprintf(a->out," prefill_chunk=%u",a->backend->prefill_chunk)<0) return -1;
     return send_text(a->out,"\n");
 }
 
@@ -111,9 +114,19 @@ static int turn(struct app *a,const uint8_t *s,size_t len)
     unsigned written=0;
     int rc=0;
     struct chat_utf8 utf8={0};
-    for(size_t i=0;i<n && !rc;i++) rc=push(a,ids[i],&next);
+    for(size_t i=0;i<n && !rc;){
+        const unsigned slots=g44_prefill_slots(a->backend->prefill_chunk,(unsigned)(n-i));
+        if(slots==1) rc=push(a,ids[i],&next);
+        else if(!a->backend->prefill) rc=-1;
+        else {
+            rc=a->backend->prefill(a->backend->ctx,ids+i,slots,&next);
+            if(!rc) a->pos+=slots; /* The prompt is already in history. */
+        }
+        i+=slots;
+    }
     const double decode_start=now();
-    const double single_seconds=n?(decode_start-start)/n:0;
+    double single_seconds=0;
+    unsigned singles=0;
     double speculative_seconds=0;
     int pause_speculation=0;
     while(!rc && written<budget && next!=CHAT_EOS && next!=CHAT_IM_END){
@@ -129,7 +142,9 @@ static int turn(struct app *a,const uint8_t *s,size_t len)
         if(m>1 && !pause_speculation) count=draft_ngram(a->history,a->pos,token,draft,m-1);
         written++;
         if(!count){
+            const double one=now();
             rc=push(a,token,&next);
+            single_seconds+=(now()-one-single_seconds)/++singles;
             continue;
         }
         const double verify_start=now();

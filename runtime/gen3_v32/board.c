@@ -150,6 +150,15 @@ int g44_case(struct g44_board *b,struct g3_program *p,const uint32_t *input,
        ((p->flags&2u) && !b->regions[G44_FP16].addr))
         return -1;
     if(g3_patch(p,b->position+1,prefix,b->position==0)) return -1;
+    if(p->m>1){
+        /* Match the P5 signed fixture: v3.2 image and host-owned commit
+         * fields for DNE/GQA/BARRIER. The dispatcher injects EPOCH_CFG. */
+        p->bytes[4]=2;
+        for(unsigned i=0;i<p->commands;i++){
+            uint8_t *record=p->bytes+64+i*32;
+            if(record[0]==2 || record[0]==4 || record[0]==6) record[7]&=0x0d;
+        }
+    }
     if(b->io.stage(b->io.opaque,input,p->m,b->position,prefix?b->bank:2u)) return -1;
     if(g44_load_tcm(b,p->bytes,p->size)) return -1;
     b->epoch++;
@@ -188,6 +197,40 @@ static int publish(struct g44_board *b,unsigned prefix,const struct g44_mail *m)
 static uint32_t selected(const struct g3_program *p,const struct g44_mail *m,unsigned i)
 {
     return p->flags&2u ? m->slot[i].fp16 : m->slot[i].token;
+}
+
+unsigned g44_prefill_slots(unsigned maximum,unsigned remaining)
+{
+    if(maximum==4 && remaining>=4) return 4;
+    return maximum>=2 && remaining>=2?2:1;
+}
+
+int g44_prefill_option(const char *value,unsigned *out)
+{
+    if(!strcmp(value,"auto")) *out=0;
+    else if(!strcmp(value,"1") || !strcmp(value,"2") || !strcmp(value,"4"))
+        *out=(unsigned)(value[0]-'0');
+    else return -1;
+    return 0;
+}
+
+unsigned g44_prefill_limit(unsigned requested,uint32_t caps)
+{
+    return caps&G44_CAP_MTP ? (requested?requested:4u) : 1u;
+}
+
+int g44_prefill(struct g44_board *b,struct g3_program *p,const uint32_t *input,
+                uint32_t *next,struct g44_mail *mail)
+{
+    if(!b || !p || !input || !next || !mail || !p->m || p->m>4) return -1;
+    for(unsigned i=0;i<p->m;i++) if(input[i]>=G3_VOCAB) return -1;
+    if(g44_case(b,p,input,p->m,1,mail)) return -1;
+    if((p->flags&2u) && !(mail->header&G44_MAIL_TOP16)) return cancel(b);
+    const uint32_t prediction=selected(p,mail,p->m-1);
+    if(prediction>=G3_VOCAB) return cancel(b);
+    if(publish(b,p->m,mail)) return -1;
+    *next=b->next=prediction;
+    return 0;
 }
 
 int g44_step(struct g44_board *b,struct g3_program *p,const uint32_t *draft,unsigned count,

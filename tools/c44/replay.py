@@ -118,10 +118,12 @@ class MMIO:
             ctl=self.regs[0x1c]
             count,mt=struct.unpack_from("<II",self.tcm,8)
             table_at=struct.unpack_from("<I",self.tcm,20)[0]
-            head,commands,_=unpack_program(self.tcm[:table_at+mt*16])
+            image=bytearray(self.tcm[:table_at+mt*16])
+            if image[4]==2: image[4]=1  # The two header versions share the layout.
+            head,commands,_=unpack_program(image)
             epoch,m,prefix=ctl&255,ctl>>20&15,ctl>>16&15
             if (m!=len(self.inputs) or count!=len(commands) or m!=head["active_m"]
-                or commands[-1].prefix!=prefix or ctl>>24&15!=(1<<m)-1
+                or commands[-1].prefix!=(prefix if m==1 or self.tcm[4]==1 else 0) or ctl>>24&15!=(1<<m)-1
                 or self.regs[0x20]!=self.pos or self.regs[0x24]!=self.pos
                 or (prefix==0)!=(self.stage_bank==2)):
                 raise ValueError("MMIO/program mismatch")
