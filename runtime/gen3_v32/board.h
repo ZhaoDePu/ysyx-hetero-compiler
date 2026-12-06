@@ -16,6 +16,7 @@ enum { G44_IDLE=1, G44_RUNNING=2, G44_DONE=4, G44_FAULT=8,
 enum { G44_START=1, G44_CANCEL=2, G44_RESET=4, G44_SWAP=8 };
 enum g44_region { G44_W4,G44_META,G44_AUX,G44_STATE0,G44_STATE1,G44_KV0,G44_KV1,G44_FP16,G44_REGIONS };
 #define G44_ABI UINT32_C(0x00030002)
+#define G44_CAP_MTP (UINT32_C(1)<<7)
 #define G44_MAIL_READY UINT32_C(0x80000000)
 #define G44_MAIL_TOP16 UINT32_C(0x01000000)
 
@@ -50,4 +51,7 @@ int g44_case(struct g44_board *,struct g3_program *,const uint32_t *,unsigned,un
              struct g44_mail *);
 int g44_step(struct g44_board *,struct g3_program *,const uint32_t *,unsigned,
              uint32_t[4],unsigned *,struct g44_mail *);
+/* plans are indexed by actual active slot count (1..4). */
+int g44_optimistic(struct g44_board *,struct g3_program *const plans[5],const uint32_t *,unsigned,
+                   uint32_t[4],unsigned *,unsigned *,struct g44_mail *);
 #endif

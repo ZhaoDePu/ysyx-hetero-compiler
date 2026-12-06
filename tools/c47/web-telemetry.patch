@@ -1,0 +1,39 @@
+--- a/server.py
++++ b/server.py
+@@ -48,7 +48,10 @@
+ GEN3_NUMBERS = ("wall", "tc", "dne", "vpu_gqa", "wse_hol", "hp0", "hp1", "hp3",
+                 "axi_b", "pos", "ctx")
+ GEN3_PERF = re.compile("gen3 perf " + " ".join(rf"{key}=([0-9]+)" for key in GEN3_NUMBERS)
+-                       + r" mode=(single|dual)")
++                       + r" mode=(single|dual)"
++                       + r"(?: mtp_m=([1-4]) mtp_draft=(off|ngram|mtp)"
++                         r" mtp_rounds=(\d+) mtp_accepted=(\d+)"
++                         r" mtp_tau=(\d+\.\d{2}) mtp_replays=(\d+))?")
+ GEN3_CONTEXTS = (128, 512, 1024, 2048)
+ GEN3_PATH_ENV = ("GEN3_CHAT_DIR", "GEN3_KIT_DIR", "GEN3_WEIGHTS_DIR", "GEN3_WEIGHTS_DIR_2B",
+                  "GEN3_BIT_DIR", "GEN3_HIGH_CBUF_KO")
+@@ -81,10 +84,22 @@
+     match = GEN3_PERF.fullmatch(line.strip())
+     if not match:
+         return None
+-    values = dict(zip(GEN3_NUMBERS, map(int, match.groups()[:-1])))
++    groups = match.groups()
++    n = len(GEN3_NUMBERS)
++    values = dict(zip(GEN3_NUMBERS, map(int, groups[:n])), mode=groups[n])
+     if values["ctx"] not in GEN3_CONTEXTS or values["pos"] > values["ctx"]:
+         return None
+-    return dict(values, mode=match.group(len(GEN3_NUMBERS) + 1))
++    m, draft, rounds, accepted, tau, replays = groups[n+1:]
++    if m is not None:
++        m, rounds, accepted, replays = map(int, (m, rounds, accepted, replays))
++        tau = float(tau)
++        if replays > rounds or not rounds <= accepted <= m * rounds:
++            return None
++        if abs(tau - (accepted / rounds if rounds else 0)) > 0.00501:
++            return None
++        values.update(mtp_m=m, mtp_draft=draft, mtp_rounds=rounds,
++                      mtp_accepted=accepted, mtp_tau=tau, mtp_replays=replays)
++    return values
+
+
+ class ApiError(Exception):

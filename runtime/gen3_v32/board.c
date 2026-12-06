@@ -145,6 +145,7 @@ int g44_case(struct g44_board *b,struct g3_program *p,const uint32_t *input,
 {
     if(!b || !p || !out || !input || b->poisoned || !ready(b) ||
        !p->m || p->m>4 || prefix>p->m ||
+       (p->m>1 && !(b->caps&G44_CAP_MTP)) ||
        p->m>b->max_ctx || b->position>b->max_ctx-p->m ||
        ((p->flags&2u) && !b->regions[G44_FP16].addr))
         return -1;
@@ -221,5 +222,47 @@ int g44_step(struct g44_board *b,struct g3_program *p,const uint32_t *draft,unsi
     b->next=token;
     *delivered=prefix;
     *mail=committed;
+    return 0;
+}
+
+int g44_optimistic(struct g44_board *b,struct g3_program *const plans[5],const uint32_t *draft,
+                   unsigned count,uint32_t out[4],unsigned *delivered,unsigned *replays,
+                   struct g44_mail *mail)
+{
+    if(!b || !plans || !out || !delivered || !replays || !mail || count>3 || (count&&!draft))
+        return -1;
+    *delivered=*replays=0;
+    const unsigned m=count+1;
+    if(m>1 && !(b->caps&G44_CAP_MTP)) return -1;
+    if(!plans[m]) return -1;
+    /* Validate every replay size before the first, shadow-only job. */
+    for(unsigned i=1;i<=m;i++)
+        if(!plans[i] || plans[i]->m!=i || (plans[i]->flags&3u)!=(plans[m]->flags&3u))
+            return -1;
+    uint32_t input[4]={b->next};
+    for(unsigned i=0;i<count;i++){
+        if(draft[i]>=G3_VOCAB) return -1;
+        input[i+1]=draft[i];
+    }
+    if(g44_case(b,plans[m],input,m,1,mail)) return -1;
+    if((plans[m]->flags&2u) && !(mail->header&G44_MAIL_TOP16)) return cancel(b);
+    unsigned k=1;
+    while(k<m && selected(plans[m],mail,k-1)==input[k]) k++;
+    const uint32_t next=selected(plans[m],mail,k-1);
+    if(next>=G3_VOCAB) return cancel(b);
+    if(k<m){
+        struct g44_mail replay;
+        if(g44_case(b,plans[k],input,k,1,&replay)) return -1;
+        if((plans[k]->flags&2u) && !(replay.header&G44_MAIL_TOP16)) return cancel(b);
+        for(unsigned i=0;i<k;i++)
+            if(selected(plans[k],&replay,i)!=selected(plans[m],mail,i)) return cancel(b);
+        replay.cycles+=mail->cycles;
+        *mail=replay;
+        *replays=1;
+    }
+    if(publish(b,k,mail)) return -1;
+    for(unsigned i=1;i<k;i++) out[i-1]=input[i];
+    out[k-1]=b->next=next;
+    *delivered=k;
     return 0;
 }

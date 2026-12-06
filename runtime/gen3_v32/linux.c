@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "board.h"
+#include "draft.h"
 #include "../include/valence_cbuf_high_uapi.h"
 #include "../../tools/c25/scalemac.h"
 
@@ -37,6 +38,8 @@ struct options {
     const char *uio,*bond,*pool,*program,*tcm,*w4,*meta,*aux,*fp16,*drafts,*input;
     uint32_t token,steps,cap_probe,reset_counters,timeout_cycles,poll_limit;
     double mhz;
+    unsigned mtp;
+    enum draft_mode draft;
 };
 
 static volatile sig_atomic_t interrupted;
@@ -451,6 +454,47 @@ static int validate_weights(struct linux_io *b,const struct g3_program *p)
     return found==1?0:-1;
 }
 
+struct mtp_plans {
+    uint8_t images[3][G3_MAX_IMAGE];
+    struct g3_program decoded[3],*by_m[5];
+};
+
+static int load_mtp_plans(struct mtp_plans *set,struct g3_program *m1,const char *path,
+                          unsigned max_m,uint32_t caps)
+{
+    set->by_m[1]=m1;
+    if(max_m<=1) return 0;
+    static const char tail[]="-m1.g3mc.bin";
+    char name[4096];
+    const size_t n=strlen(path);
+    if(!(caps&G44_CAP_MTP) || m1->m!=1 || n<sizeof(tail)-1 || n>=sizeof(name) ||
+       strcmp(path+n-(sizeof(tail)-1),tail)) return -1;
+    memcpy(name,path,n+1);
+    const uint32_t table=le32(m1->bytes+20);
+    for(unsigned m=2;m<=max_m;m++){
+        name[n-(sizeof(tail)-1)+2]=(char)('0'+m);
+        struct g3_program *p=&set->decoded[m-2];
+        unsigned char *image=set->images[m-2];
+        size_t bytes;
+        if(read_file(name,image,G3_MAX_IMAGE,&bytes) || bytes>0x3280 ||
+           g44_parse(p,image,bytes,caps) || p->m!=m || (p->flags&3u)!=m1->flags ||
+           bytes-le32(image+20)!=m1->size-table ||
+           memcmp(image+le32(image+20),m1->bytes+table,m1->size-table)) return -1;
+        set->by_m[m]=p;
+    }
+    return 0;
+}
+
+static unsigned supported_mtp(unsigned request,uint32_t caps,enum draft_mode draft)
+{
+    if(request<=1 || draft==DRAFT_OFF) return 1;
+    if(!(caps&G44_CAP_MTP)){
+        fputs("MTP_MULTI_M4 unavailable; using M=1.\n",stderr);
+        return 1;
+    }
+    return request;
+}
+
 static void show(const struct g44_mail *m,double mhz)
 {
     static const char *const units[6]={"HP0","HP1","HP3","HP3_WR","WSE_FIFO","ENGINE_BUSY"};
@@ -497,6 +541,7 @@ static int args(int argc,char **argv,struct options *o)
         else if(!strcmp(k,"--drafts")) target=&o->drafts;
         else if(!strcmp(k,"--input")) target=&o->input;
         if(target) {*target=v;continue;}
+        if(!strcmp(k,"--draft")){ if(draft_parse(v,&o->draft)) return -1; continue; }
         if(!strcmp(k,"--freq-mhz")){
             char *end;
             o->mhz=strtod(v,&end);
@@ -505,7 +550,8 @@ static int args(int argc,char **argv,struct options *o)
         }
         uint64_t val;
         if(number(v,&val) || val>UINT32_MAX) return -1;
-        if(!strcmp(k,"--token")) o->token=(uint32_t)val;
+        if(!strcmp(k,"--mtp") && val>=1 && val<=4) o->mtp=(unsigned)val;
+        else if(!strcmp(k,"--token")) o->token=(uint32_t)val;
         else if(!strcmp(k,"--steps")) o->steps=(uint32_t)val;
         else if(!strcmp(k,"--timeout-cycles")) o->timeout_cycles=(uint32_t)val;
         else if(!strcmp(k,"--poll-limit") && val) o->poll_limit=(uint32_t)val;
@@ -523,6 +569,7 @@ int main(int argc,char **argv)
         fputs("usage: gen3-board --probe [--uio /dev/uio1]\n"
               "       gen3-board --bond-uio DEVICE --program G3MC --tcm TCM --w4 W4 --meta META --aux AUX\n"
               "       [--cbuf-dev DEVICE | --pool-uio DEVICE] [--token ID --steps N] [--drafts FILE]\n"
+              "       [--mtp 1|2|3|4] [--draft auto|ngram|mtp|off]\n"
               "       [--two-stage-fp16 FILE] [--freq-mhz MHZ] [--reset-counters] [--input HIDDEN]\n",stderr);
         return 2;
     }
@@ -535,6 +582,7 @@ int main(int argc,char **argv)
         .cached=!o.pool || strncmp(o.pool,"/dev/uio",8)!=0};
     struct g44_board board;
     struct g3_program program;
+    struct mtp_plans plans={0};
     struct g44_span regions[G44_REGIONS]={{0,0}};
     struct g44_io api={&io,read_reg,write_reg,wait_poll,stage};
     uint8_t raw[16384],tcm[16384];
@@ -547,6 +595,11 @@ int main(int argc,char **argv)
         goto out;
     }
     const uint32_t caps=read_reg(&io,G44_CAPS);
+    const unsigned active_m=supported_mtp(o.mtp,caps,o.draft);
+    if(active_m>1 && o.draft==DRAFT_MTP && !o.drafts){
+        fputs("Official online MTP is unavailable; use --drafts or select ngram.\n",stderr);
+        goto out;
+    }
     if(!o.cap_probe && o.pool==NULL){
         uint8_t header[64];
         if(aux_header(o.aux,header)) goto out;
@@ -558,7 +611,8 @@ int main(int argc,char **argv)
     if(o.cap_probe) {result=0;goto out;}
     if((read_reg(&io,G44_STATUS)&(G44_IDLE|G44_RUNNING|G44_ALL_B))!=(G44_IDLE|G44_ALL_B) ||
        read_file(o.program,raw,sizeof(raw),&bytes) || g44_parse(&program,raw,bytes,caps) ||
-       (!!(program.flags&2u)!=!!o.fp16) || ((program.m>1)!=!!o.drafts) ||
+       (!!(program.flags&2u)!=!!o.fp16) || (o.mtp ? program.m!=1 : ((program.m>1)!=!!o.drafts)) ||
+       load_mtp_plans(&plans,&program,o.program,active_m,caps) ||
        read_file(o.tcm,tcm,sizeof(tcm),&tcm_size) || tcm_size!=sizeof(tcm) ||
        le32(tcm+0x3b00)!=0x32424e47 || le32(tcm+0x3b04)!=BOARD_BASE ||
        le32(tcm+0x3b08)!=BOARD_BASE+G44_CTRL || le32(tcm+0x3b0c)!=BOARD_BASE+G44_STATUS ||
@@ -580,7 +634,7 @@ int main(int argc,char **argv)
     }
     if(o.drafts && !(drafts=fopen(o.drafts,"r"))) goto out;
     const uint32_t need=63u|((program.flags&1u)?1u<<11:0)|((program.flags&2u)?1u<<6:0)|
-                          ((program.flags&4u)?1u<<7:0);
+                          ((program.flags&4u)||active_m>1?G44_CAP_MTP:0);
     /* Keep the loaded §9 binding in sync with the selected §5 image. */
     for(unsigned i=0;i<4;i++){
         tcm[0x3b1c+i]=(uint8_t)(need>>(8*i));
@@ -588,18 +642,51 @@ int main(int argc,char **argv)
     }
     if(g44_load_tcm(&board,tcm,sizeof(tcm))) goto out;
     if(o.reset_counters) write_reg(&io,G44_CTRL,G44_RESET);
+    uint32_t history[2048];
+    size_t used=0;
+    uint64_t single_cycles=0,batch_cycles=0,batch_tokens=0;
+    int pause_ngram=0;
     for(uint32_t i=0;i<o.steps;i++){
         uint32_t draft[3],tokens[4];
-        unsigned count=program.m-1, delivered;
+        unsigned count=program.m-1,delivered,replays=0;
+        const uint32_t seed=board.next;
         struct g44_mail mail;
-        for(unsigned j=0;j<count;j++)
-            if(fscanf(drafts,"%" SCNu32,&draft[j])!=1 || draft[j]>=G3_VOCAB) goto out;
-        if(g44_step(&board,&program,draft,count,tokens,&delivered,&mail)){
+        int step_result;
+        if(active_m>1){
+            const unsigned room=board.max_ctx-board.position;
+            const unsigned request=room<active_m?room:active_m;
+            count=0;
+            if(request>1 && o.drafts){
+                count=request-1;
+                for(unsigned j=0;j<count;j++)
+                    if(fscanf(drafts,"%" SCNu32,&draft[j])!=1 || draft[j]>=G3_VOCAB) goto out;
+            }else if(request>1 && !pause_ngram){
+                count=draft_ngram(history,used,seed,draft,request-1);
+            }
+            step_result=g44_optimistic(&board,plans.by_m,draft,count,tokens,&delivered,&replays,&mail);
+        }else{
+            for(unsigned j=0;j<count;j++)
+                if(fscanf(drafts,"%" SCNu32,&draft[j])!=1 || draft[j]>=G3_VOCAB) goto out;
+            step_result=g44_step(&board,&program,draft,count,tokens,&delivered,&mail);
+        }
+        if(step_result){
             fprintf(stderr,"decode failed at position %" PRIu32 ", status=0x%08" PRIx32
                     " error=%" PRIu32 "\n",board.position,read_reg(&io,G44_STATUS),read_reg(&io,G44_ERROR));
             goto out;
         }
         for(unsigned j=0;j<delivered;j++) printf("token_id=%" PRIu32 "\n",tokens[j]);
+        if(active_m>1){
+            if(!count) single_cycles=mail.cycles;
+            else if(!o.drafts && o.draft==DRAFT_AUTO){
+                batch_cycles+=mail.cycles;
+                batch_tokens+=delivered;
+                if(single_cycles && batch_cycles/batch_tokens>single_cycles) pause_ngram=1;
+            }
+            if(used+delivered>sizeof(history)/sizeof(*history)) used=0;
+            history[used++]=seed;
+            for(unsigned j=1;j<delivered;j++) history[used++]=tokens[j-1];
+            printf("mtp_m=%u mtp_accepted=%u mtp_replays=%u\n",count+1,delivered,replays);
+        }
         show(&mail,o.mhz);
     }
     result=0;

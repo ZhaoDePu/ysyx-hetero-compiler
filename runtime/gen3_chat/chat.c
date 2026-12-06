@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "chat.h"
+#include "../gen3_v32/draft.h"
 
 #include <inttypes.h>
 #include <string.h>
@@ -14,6 +15,8 @@ struct app {
     unsigned pos, max_new;
     int think;
     const char *mode;
+    uint32_t history[CHAT_MAX_CONTEXT];
+    unsigned rounds, accepted, replays;
 };
 
 static double now(void)
@@ -37,7 +40,7 @@ static int emit(void *ctx,const uint8_t *s,size_t n)
 static int push(struct app *a,uint32_t in,uint32_t *out)
 {
     if(a->pos>=a->backend->limit || a->backend->step(a->backend->ctx,in,out)) return -1;
-    a->pos++;
+    a->history[a->pos++]=in;
     return 0;
 }
 
@@ -57,7 +60,7 @@ static int prompt_tokens(struct app *a,const uint8_t *input,size_t len,uint32_t 
     *n=0;
     for(unsigned i=a->pos?0u:1u;i<(a->think?4u:5u);i++){
         size_t written;
-        const int rc=chat_bpe_encode(a->bpe,chunks[i],sizes[i],i!=2,ids+*n,a->backend->limit-*n,&written);
+        const int rc=chat_bpe_encode(a->bpe,chunks[i],sizes[i],i!=2,ids+*n,a->backend->limit-a->pos-*n,&written);
         if(rc) return rc;
         *n+=written;
     }
@@ -74,17 +77,22 @@ static int telemetry(struct app *a,unsigned tokens,double prefill,double decode)
                "z15 wall=%" PRIu64 " npu_attn=%u vpu=%u gpu=%u dma_bytes=%" PRIu64
                " ddr_high_water=%" PRIu64 " ERROR=%u\n"
                "gen3 perf wall=%" PRIu64 " tc=%u dne=%u vpu_gqa=%u wse_hol=%u hp0=%u hp1=%u"
-               " hp3=%u axi_b=%u pos=%u ctx=%u mode=%s\n",
+               " hp3=%u axi_b=%u pos=%u ctx=%u mode=%s",
                prefill*1000,tps,tokens,a->mode,s.wall,gqa,dne,tc,s.dma_bytes,
                a->backend->pool_bytes,s.error,s.wall,tc,dne,gqa,s.counters[4][0],
                s.counters[0][3],s.counters[1][3],s.counters[2][3],s.counters[3][2],
                a->pos,a->backend->limit,a->mode)<0) return -1;
-    return fflush(a->out);
+    if(a->backend->mtp>1 &&
+       fprintf(a->out," mtp_m=%u mtp_draft=ngram mtp_rounds=%u mtp_accepted=%u mtp_tau=%.2f mtp_replays=%u",
+               a->backend->mtp,a->rounds,a->accepted,
+               a->rounds?(double)a->accepted/a->rounds:0.0,a->replays)<0) return -1;
+    return send_text(a->out,"\n");
 }
 
 static int turn(struct app *a,const uint8_t *s,size_t len)
 {
-    uint32_t ids[CHAT_MAX_CONTEXT],next=CHAT_EOS;
+    uint32_t *ids=a->history+a->pos,next=CHAT_EOS;
+    a->rounds=a->accepted=a->replays=0;
     size_t n=0;
     const int encoded=prompt_tokens(a,s,len,ids,&n);
     if(encoded<0) return -1;
@@ -105,14 +113,45 @@ static int turn(struct app *a,const uint8_t *s,size_t len)
     struct chat_utf8 utf8={0};
     for(size_t i=0;i<n && !rc;i++) rc=push(a,ids[i],&next);
     const double decode_start=now();
+    const double single_seconds=n?(decode_start-start)/n:0;
+    double speculative_seconds=0;
+    int pause_speculation=0;
     while(!rc && written<budget && next!=CHAT_EOS && next!=CHAT_IM_END){
         const uint32_t token=next;
+        uint32_t draft[3],result[4];
+        unsigned granted=1,replays=0,count=0;
         size_t size;
         const uint8_t *value=chat_bpe_token(a->bpe,token,&size);
         if(!value || (!chat_bpe_special(a->bpe,token) &&
             chat_utf8_feed(&utf8,value,size,emit,a->out))) { rc=-1;break; }
+        unsigned m=a->backend->mtp;
+        if(m>budget-written) m=budget-written;
+        if(m>1 && !pause_speculation) count=draft_ngram(a->history,a->pos,token,draft,m-1);
         written++;
-        rc=push(a,token,&next);
+        if(!count){
+            rc=push(a,token,&next);
+            continue;
+        }
+        const double verify_start=now();
+        if(!a->backend->batch || a->backend->batch(a->backend->ctx,token,draft,count,result,
+                                                    &granted,&replays) ||
+           !granted || granted>count+1){ rc=-1;break; }
+        a->history[a->pos++]=token;
+        for(unsigned i=1;i<granted;i++){
+            const uint32_t accepted=result[i-1];
+            a->history[a->pos++]=accepted;
+            value=chat_bpe_token(a->bpe,accepted,&size);
+            if(!value || chat_utf8_feed(&utf8,value,size,emit,a->out)){rc=-1;break;}
+            written++;
+        }
+        next=result[granted-1];
+        a->rounds++;
+        a->accepted+=granted;
+        a->replays+=replays;
+        speculative_seconds+=now()-verify_start;
+        if(a->backend->tune_mtp && single_seconds>0 &&
+           speculative_seconds>a->accepted*single_seconds)
+            pause_speculation=1;
     }
     /* Feed a single ChatML terminator even when the model chose EOS or the UI capped the turn. */
     if(!rc) rc=push(a,CHAT_IM_END,&next);
@@ -127,7 +166,7 @@ int chat_session(const struct chat_bpe *bpe,struct chat_backend *backend,FILE *i
 {
     if(!chat_context_supported(backend->limit) || !max_new || max_new>CHAT_MAX_NEW)
         return -1;
-    struct app a={bpe,backend,out,0,max_new,think,mode};
+    struct app a={.bpe=bpe,.backend=backend,.out=out,.max_new=max_new,.think=think,.mode=mode};
     for(;;){
         uint8_t input[INPUT_BYTES];
         size_t len=0;
