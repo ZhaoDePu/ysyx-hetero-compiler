@@ -140,8 +140,9 @@ static int mailbox(struct g44_board *b,unsigned m,unsigned prefix,int head,struc
     return cancel(b);
 }
 
-int g44_case(struct g44_board *b,struct g3_program *p,const uint32_t *input,
-             unsigned prefix,unsigned head,struct g44_mail *out)
+int g44_case_ex(struct g44_board *b,struct g3_program *p,const uint32_t *input,
+                unsigned prefix,unsigned head,unsigned reply,g44_arm_fn arm,void *ctx,
+                struct g44_mail *out)
 {
     if(!b || !p || !out || !input || b->poisoned || !ready(b) ||
        !p->m || p->m>4 || prefix>p->m ||
@@ -170,8 +171,15 @@ int g44_case(struct g44_board *b,struct g3_program *p,const uint32_t *input,
     wr(b,G44_CONTEXT,b->position);
     wr(b,G44_BANK,bank_word(b->bank));
     wr(b,G44_TIMEOUT,b->timeout_cycles);
+    if(arm && arm(ctx)) return -1;
     wr(b,G44_CTRL,G44_START);
-    return mailbox(b,p->m,prefix,(int)head,out);
+    return mailbox(b,p->m,reply,(int)head,out);
+}
+
+int g44_case(struct g44_board *b,struct g3_program *p,const uint32_t *input,
+             unsigned prefix,unsigned head,struct g44_mail *out)
+{
+    return g44_case_ex(b,p,input,prefix,head,prefix,NULL,NULL,out);
 }
 
 static int publish(struct g44_board *b,unsigned prefix,const struct g44_mail *m)

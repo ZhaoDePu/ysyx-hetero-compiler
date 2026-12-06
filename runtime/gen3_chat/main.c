@@ -81,10 +81,7 @@ static int hw_open(struct hardware *h,struct chat_backend *backend,const struct 
     const unsigned mtp=supported_mtp(v->mtp,caps,v->draft);
     const unsigned prefill=g44_prefill_limit(v->prefill_chunk,caps);
     const unsigned plan_m=prefill>mtp?prefill:mtp;
-    if(mtp>1 && v->draft==DRAFT_MTP){
-        fputs("Official online MTP is unavailable in this kit; select auto or ngram.\n",stderr);
-        return -1;
-    }
+    const enum draft_mode actual=select_draft(io,mtp,v->draft,v->p5m2_build);
     if(read_file(v->program,h->image,sizeof(h->image),&bytes) ||
        g44_parse(&h->program,h->image,bytes,caps) || h->program.m!=1 ||
        h->program.flags!=(unsigned)!strcmp(o->mode,"dual") ||
@@ -115,7 +112,7 @@ static int hw_open(struct hardware *h,struct chat_backend *backend,const struct 
     backend->limit=io->max_ctx;
     backend->mtp=mtp;
     backend->prefill_chunk=prefill;
-    backend->tune_mtp=v->draft==DRAFT_AUTO;
+    backend->tune_mtp=actual==DRAFT_AUTO;
     for(unsigned i=0;i<G44_REGIONS;i++){
         const uint64_t end=io->offset[i]+io->size[i];
         if(end>backend->pool_bytes) backend->pool_bytes=end;
@@ -368,6 +365,10 @@ static int chat_args(int argc,char **argv,struct chat_options *o)
             uint64_t ctx;
             if(number(v,&ctx) || ctx>CHAT_MAX_CONTEXT || !chat_context_supported((unsigned)ctx)) return -1;
             o->max_ctx=(unsigned)ctx;
+        }else if(!strcmp(arg,"--p5m2-build")){
+            uint64_t build;
+            if(number(v,&build) || !build || build>UINT32_MAX) return -1;
+            o->hw.p5m2_build=(uint32_t)build;
         }else if(!strcmp(arg,"--timeout-cycles")){
             uint64_t cycles;
             if(number(v,&cycles) || !cycles || cycles>UINT32_MAX) return -1;
@@ -414,7 +415,7 @@ static void usage(FILE *out)
           "          --program G3MC --tcm TCM --w4 W4 --meta SCALE_ZP --aux AUX\n"
           "          [--model 0.8B|2B] [--max-ctx 128|512|1024|2048] [--timeout-cycles N]\n"
           "          [--prefill-chunk auto|1|2|4]\n"
-          "          [--mtp 1|2|3|4] [--draft auto|ngram|mtp|off]\n"
+          "          [--mtp 1|2|3|4] [--draft auto|ngram|mtp|off] [--p5m2-build ID]\n"
           "          Start with --mock to run without a board.\n",out);
 }
 

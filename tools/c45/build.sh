@@ -13,7 +13,7 @@ build() {
     "$compiler" -std=c99 -O2 -ffp-contract=off -Wall -Wextra -Werror \
         -ffunction-sections -Wl,--gc-sections "$@" \
         runtime/gen3_chat/main.c runtime/gen3_chat/chat.c runtime/gen3_chat/bpe.c \
-        runtime/gen3_v32/board.c runtime/gen3/host.c -o "$out/$target"
+        runtime/gen3_v32/board.c runtime/gen3_v32/pfx.c runtime/gen3/host.c -o "$out/$target"
 }
 build "${CC:-cc}" gen3-chat-x86-64
 build "$cross" gen3-chat-aarch64

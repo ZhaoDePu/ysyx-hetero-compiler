@@ -47,6 +47,9 @@ int g44_open(struct g44_board *,const struct g44_io *,const struct g44_span[G44_
              uint32_t hidden,uint32_t max_ctx,uint32_t timeout,uint32_t polls,uint32_t token);
 int g44_parse(struct g3_program *,uint8_t *,size_t,uint32_t);
 int g44_load_tcm(struct g44_board *, const uint8_t *,size_t);
+typedef int (*g44_arm_fn)(void *);
+int g44_case_ex(struct g44_board *,struct g3_program *,const uint32_t *,unsigned,unsigned,
+                unsigned,g44_arm_fn,void *,struct g44_mail *);
 int g44_case(struct g44_board *,struct g3_program *,const uint32_t *,unsigned,unsigned,
              struct g44_mail *);
 int g44_step(struct g44_board *,struct g3_program *,const uint32_t *,unsigned,

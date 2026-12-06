@@ -12,7 +12,7 @@ for arch in x86-64 aarch64; do
         cc=${CC:-cc}
     fi
     "$cc" -std=c99 -O2 -ffp-contract=off -Wall -Wextra -Werror \
-        runtime/gen3_v32/linux.c runtime/gen3_v32/board.c runtime/gen3/host.c \
+        runtime/gen3_v32/linux.c runtime/gen3_v32/board.c runtime/gen3_v32/pfx.c runtime/gen3/host.c \
         -o "$out/gen3-board-$arch"
 done
 readelf -h "$out/gen3-board-aarch64" | grep AArch64

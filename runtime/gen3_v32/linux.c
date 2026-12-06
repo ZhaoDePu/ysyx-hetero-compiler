@@ -3,6 +3,7 @@
 
 #include "board.h"
 #include "draft.h"
+#include "pfx.h"
 #include "../include/valence_cbuf_high_uapi.h"
 #include "../../tools/c25/scalemac.h"
 
@@ -36,7 +37,7 @@ struct linux_io {
 };
 struct options {
     const char *uio,*bond,*pool,*program,*tcm,*w4,*meta,*aux,*fp16,*drafts,*input;
-    uint32_t token,steps,cap_probe,reset_counters,timeout_cycles,poll_limit;
+    uint32_t token,steps,cap_probe,reset_counters,timeout_cycles,poll_limit,p5m2_build;
     double mhz;
     unsigned mtp,prefill_chunk;
     const char *prompt_tokens;
@@ -496,6 +497,22 @@ static unsigned supported_mtp(unsigned request,uint32_t caps,enum draft_mode dra
     return request;
 }
 
+static enum draft_mode select_draft(struct linux_io *io,unsigned m,enum draft_mode option,
+                                   uint32_t expected)
+{
+    if(m<=1) return DRAFT_OFF;
+    const int requested=option==DRAFT_MTP || option==DRAFT_AUTO;
+    /* Set transport_ready only after TAP lifetime, draft position and KV-only
+     * repair are verified against the same built hardware revision. */
+    const enum g48_path path=g48_path(read_reg(io,G44_CAPS),read_reg(io,G44_BUILD),
+                                     expected,m,requested,0);
+    if(path==G48_BUILD_MISMATCH)
+        fputs("P5-M2 official MTP transport is unverified; using the C47B draft path.\n",stderr);
+    else if(option==DRAFT_MTP)
+        fputs("Official MTP unavailable on this build; using the C47B draft path.\n",stderr);
+    return option==DRAFT_MTP?DRAFT_NGRAM:option;
+}
+
 static void show(const struct g44_mail *m,double mhz)
 {
     static const char *const units[6]={"HP0","HP1","HP3","HP3_WR","WSE_FIFO","ENGINE_BUSY"};
@@ -557,6 +574,7 @@ static int args(int argc,char **argv,struct options *o)
         uint64_t val;
         if(number(v,&val) || val>UINT32_MAX) return -1;
         if(!strcmp(k,"--mtp") && val>=1 && val<=4) o->mtp=(unsigned)val;
+        else if(!strcmp(k,"--p5m2-build")) o->p5m2_build=(uint32_t)val;
         else if(!strcmp(k,"--token")) o->token=(uint32_t)val;
         else if(!strcmp(k,"--steps")) o->steps=(uint32_t)val;
         else if(!strcmp(k,"--timeout-cycles")) o->timeout_cycles=(uint32_t)val;
@@ -609,7 +627,7 @@ int main(int argc,char **argv)
               "       gen3-board --bond-uio DEVICE --program G3MC --tcm TCM --w4 W4 --meta META --aux AUX\n"
               "       [--cbuf-dev DEVICE | --pool-uio DEVICE] [--token ID --steps N] [--drafts FILE]\n"
               "       [--prompt-tokens FILE --prefill-chunk auto|1|2|4]\n"
-              "       [--mtp 1|2|3|4] [--draft auto|ngram|mtp|off]\n"
+              "       [--mtp 1|2|3|4] [--draft auto|ngram|mtp|off] [--p5m2-build ID]\n"
               "       [--two-stage-fp16 FILE] [--freq-mhz MHZ] [--reset-counters] [--input HIDDEN]\n",stderr);
         return 2;
     }
@@ -638,10 +656,8 @@ int main(int argc,char **argv)
     const unsigned active_m=supported_mtp(o.mtp,caps,o.draft);
     const unsigned prefill=o.prompt_tokens?g44_prefill_limit(o.prefill_chunk,caps):1;
     const unsigned plan_m=prefill>active_m?prefill:active_m;
-    if(active_m>1 && o.draft==DRAFT_MTP && !o.drafts){
-        fputs("Official online MTP is unavailable; use --drafts or select ngram.\n",stderr);
-        goto out;
-    }
+    if(!o.cap_probe && !o.drafts)
+        o.draft=select_draft(&io,active_m,o.draft,o.p5m2_build);
     if(!o.cap_probe && o.pool==NULL){
         uint8_t header[64];
         if(aux_header(o.aux,header)) goto out;
