@@ -44,7 +44,7 @@ def build(activation, directory, wave_so, gen3_so, out):
         cmd=Descriptor(3,5 if prep else 6,255,0,1,0,0,0,0,h,2*h if prep else 0,
                        NULL,NULL,src0,src1,dst,24)
         hex_rows(p/"job.hex",WIRE.pack(*cmd.words()).ljust(64,b"\0")+aux[:64]+row)
-        hex_rows(p/"aux.hex",aux)
+        hex_rows(p/"ddr-aux.hex",aux)
         data=bytearray(64*16384)
         data[src0*64:src0*64+4*h]=inputs[0 if prep else 1].tobytes()
         if prep:
@@ -73,6 +73,7 @@ def instrument(fixture):
         lost_prep_beats<=lost_prep_beats+1;
 """+marker)
     source = source.replace("cycle_count<40000","cycle_count<12000")
+    source = source.replace("case/aux.hex","case/ddr-aux.hex")
     return source.replace(timeout,
         'if(done_valid!==1\'b1) $fatal(1,"timeout state=%0d lost_prep_beats=%0d",dut.state,lost_prep_beats);')
 
