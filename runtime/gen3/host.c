@@ -36,7 +36,8 @@ int g3_parse(struct g3_program *p,uint8_t *b,size_t len,uint32_t caps)
         const unsigned op=r[0], prod=r[3]&15u;
         const uint32_t word=u32(r+4);
         if(op>6 || ((i+1u==n)!=(op==6)) || ((word&65535u)&~slots)
-           || (m==3 && r[3]>>4!=7) || word>>28>m) return -1;
+           || (m==3 && r[3]>>4!=7) || word>>28>m ||
+           (op==4 && r[1] && (r[1]!=1 || m!=1 || word>>28!=1 || !(caps&G3_CAP_GQA_KV_ONLY)))) return -1;
         if(op!=0 && op!=6) slots|=1u<<prod;
     }
     p->bytes=b; p->size=len; p->commands=n; p->m=m; p->flags=flags;
@@ -48,6 +49,7 @@ int g3_patch(struct g3_program *p,uint32_t context,unsigned prefix,int cold)
     if(!p || !p->bytes || !context || context>32768u || prefix>p->m || (cold && context!=1u)) return -1;
     for(unsigned i=0;i<p->commands;i++){
         uint8_t *r=p->bytes+64+i*32;
+        if(r[0]==4 && r[1]==1 && (prefix!=1 || p->m!=1)) return -1;
         if(r[0]==2 || r[0]==4 || r[0]==6){
             uint32_t w=u32(r+4)&~(UINT32_C(0xf6)<<24);
             w|=prefix<<28;

@@ -62,6 +62,7 @@ int g44_case_ex(struct g44_board *,struct g3_program *,const uint32_t *,unsigned
                 unsigned,g44_arm_fn,void *,struct g44_mail *);
 int g44_case(struct g44_board *,struct g3_program *,const uint32_t *,unsigned,unsigned,
              struct g44_mail *);
+int g50_publish_kv(struct g44_board *,const struct g44_mail *);
 int g44_companion(struct g44_board *,struct g3_program *,uint32_t,int,uint32_t,struct g44_mail *);
 int g44_step(struct g44_board *,struct g3_program *,const uint32_t *,unsigned,
              uint32_t[4],unsigned *,struct g44_mail *);

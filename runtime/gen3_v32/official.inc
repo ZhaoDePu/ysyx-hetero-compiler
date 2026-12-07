@@ -1,6 +1,7 @@
 /* Linux transport for the signed Wave 5B official MTP plans. Included by
  * linux.c so chat and board share one implementation and the cbuf lease. */
 #define P5M2_BUILD UINT32_C(0x821f0f6b)
+#define P6A_BUILD UINT32_C(0x1d307077)
 #define SHORTLIST 16384u
 #define QWEN_EOS 248044u
 #define QWEN_IM_END 248046u
@@ -17,12 +18,20 @@ struct official {
     uint8_t one_image[G3_MAX_IMAGE],companion_image[2][G3_MAX_IMAGE];
     uint32_t ids[SHORTLIST];
     uint32_t history,trial_pos;
-    unsigned tap_slot;
+    unsigned tap_slot,kv_bank;
+    int native_kv;
     uint64_t cycles,repair_ns;
     struct mtp_control control;
     int last_spec;
     int enabled;
 };
+
+static int official_build(uint32_t caps,uint32_t build,unsigned m)
+{
+    if(build==P6A_BUILD)
+        return (caps&G3_CAP_GQA_KV_ONLY) && g48_enabled(caps,build,P6A_BUILD,m);
+    return !(caps&G3_CAP_GQA_KV_ONLY) && g48_enabled(caps,build,P5M2_BUILD,m);
+}
 
 static unsigned effective_mtp(const struct options *o,uint32_t caps,uint32_t build)
 {
@@ -30,16 +39,16 @@ static unsigned effective_mtp(const struct options *o,uint32_t caps,uint32_t bui
     unsigned m=o->mtp;
     if(!m && !o->drafts && !o->input && !o->fp16 &&
        (o->draft==DRAFT_AUTO || o->draft==DRAFT_MTP) &&
-       g48_enabled(caps,build,P5M2_BUILD,2)) m=2;
+       official_build(caps,build,2)) m=2;
     return supported_mtp(m,caps,o->draft);
 }
 
 static int signed_official(const struct options *o,struct linux_io *io,unsigned m)
 {
+    const uint32_t build=read_reg(io,G44_BUILD);
     return !o->input && !o->drafts && !o->fp16 &&
            (o->draft==DRAFT_AUTO || o->draft==DRAFT_MTP) &&
-           (!o->p5m2_build || o->p5m2_build==P5M2_BUILD) &&
-           g48_enabled(read_reg(io,G44_CAPS),read_reg(io,G44_BUILD),P5M2_BUILD,m);
+           (!o->p5m2_build || o->p5m2_build==build) && official_build(read_reg(io,G44_CAPS),build,m);
 }
 
 static int asset(char path[4096],const char *dir,const char *name)
@@ -69,10 +78,11 @@ static int official_clear(struct official *o)
     o->pfx.active=0;
     o->target->bank=0;
     o->tap_slot=0;
+    o->kv_bank=0;
     o->trial_pos=0;
     o->history=0;
     const enum mtp_policy policy=o->control.policy;
-    o->control=(struct mtp_control){.policy=policy};
+    o->control=(struct mtp_control){.policy=policy,.p6a=o->native_kv};
     return 0;
 }
 
@@ -86,6 +96,12 @@ static int official_read_program(struct official *o,const char *path,unsigned i)
        b[64]!=3 || b[65]!=5 || le32(b+72)!=o->io->hidden ||
        le32(b+76)!=2*o->io->hidden || le32(b+88)!=(TAP_BLOCK<<16|EMBED_BLOCK) ||
        le32(b+92)!=(24u<<16|1280u)) return -1;
+    if(i){
+        const uint8_t *gqa=b+64+7*32;
+        if(b[64+6*32]!=3 || b[65+6*32]!=4 || gqa[0]!=4 ||
+           gqa[1]!=(unsigned)o->native_kv || le32(gqa+8)!=8 ||
+           (gqa[7]>>4)!=1 || b[64+8*32]!=6 || (b[71+8*32]>>4)!=1) return -1;
+    }
     for(unsigned j=0;j<le32(b+12);j++){
         const uint8_t *r=b+le32(b+20)+j*16;
         const uint64_t w=le32(r),meta=le32(r+4),oc=le32(r+8),k=le32(r+12);
@@ -127,6 +143,7 @@ static int official_open(struct official *o,struct linux_io *io,struct g44_board
     o->io=io;
     o->target=b;
     o->control.policy=options->mtp_mode;
+    o->native_kv=(b->caps&G3_CAP_GQA_KV_ONLY)!=0;
     if(options->official_dir){
         if(strlen(options->official_dir)>=sizeof(dir)) return -1;
         strcpy(dir,options->official_dir);
@@ -156,7 +173,7 @@ static int official_open(struct official *o,struct linux_io *io,struct g44_board
     for(unsigned m=1;m<=max_m;m++)
         if(official_taps(o->target_plans.by_m[m],legacy->by_m[m])) return -1;
     if(asset(path,dir,"draft.g3mc.bin") || official_read_program(o,path,0) ||
-       asset(path,dir,"repair.g3mc.bin") || official_read_program(o,path,1)) return -1;
+       asset(path,dir,o->native_kv?"repair-kv-only.g3mc.bin":"repair.g3mc.bin") || official_read_program(o,path,1)) return -1;
     uint8_t header[64];
     if(asset(path,dir,aux) || aux_header(path,header) || le32(header+16)!=io->hidden ||
        le32(header+44)!=io->max_ctx) return -1;
@@ -182,6 +199,19 @@ static int official_staged(void *ctx,const uint32_t *input,unsigned m,unsigned p
     return 0;
 }
 
+static uint64_t draft_kv_offset(const struct official *o,unsigned bank)
+{
+    return o->layout.region[G48_KV0+bank].addr-o->io->pool.address;
+}
+
+static int mirror_draft_tail(struct official *o)
+{
+    if(!o->history) return 0;
+    const uint64_t tail=(o->history-1)*(uint64_t)KV_RECORD;
+    return timed_pool_copy(o->io,draft_kv_offset(o,o->kv_bank)+tail,
+                           draft_kv_offset(o,o->kv_bank^1u)+tail,KV_RECORD);
+}
+
 static int official_job(struct official *o,uint32_t token,uint32_t pos,unsigned tap,
                         struct g44_mail *mail,int head)
 {
@@ -197,31 +227,43 @@ static int official_job(struct official *o,uint32_t token,uint32_t pos,unsigned 
     p->bytes[91]=(uint8_t)(tap_block>>8);
     __sync_synchronize();
     for(unsigned i=0;i<3;i++) job.regions[G44_W4+i]=o->layout.region[G48_W4+i];
-    job.regions[G44_KV0]=o->layout.region[G48_KV0];
-    job.regions[G44_KV1]=o->layout.region[G48_KV1];
+    if(o->native_kv){
+        if(mirror_draft_tail(o)) goto fail;
+        g48_map_target(&o->pfx,&job);
+    }else job.bank=0;
+    job.regions[G44_KV0+job.bank]=o->layout.region[G48_KV0+o->kv_bank];
+    job.regions[G44_KV0+(job.bank^1u)]=o->layout.region[G48_KV0+(o->kv_bank^1u)];
     job.position=pos;
-    job.bank=0;
     job.io.stage=official_staged;
     job.role=head?G49_DRAFT:G49_REPAIR;
-    /* Repair does not consume attention output. Only the independently
-     * generated K/V record is committed. A real old record is staged at
-     * history index zero when one is available, never at a fake position. */
-    const uint32_t history=head?pos-1:(uint32_t)(pos>1);
+    /* P6A KV-only ignores history DMA but validates K = CTX_LEN + 1.
+     * P5-M2 repair keeps the C49 one-record short scan. */
+    const uint32_t history=(head || o->native_kv)?pos-1:(uint32_t)(pos>1);
     const int rc=g44_companion(&job,p,token,head,history,mail);
     o->target->epoch=job.epoch;
-    if(rc){
-        o->target->poisoned=1;
-        return -1;
+    if(rc) goto fail;
+    if(o->native_kv && !head){
+        const uint64_t shadow=draft_kv_offset(o,o->kv_bank^1u);
+        /* Hardware writes at absolute pos; the compact draft starts at
+         * position 1. Move the drained row within shadow before publish. */
+        if(timed_pool_copy(io,shadow+pos*(uint64_t)KV_RECORD,
+                           shadow+(pos-1)*(uint64_t)KV_RECORD,KV_RECORD) ||
+           g50_publish_kv(&job,mail)) goto fail;
+        o->kv_bank^=1u;
+        o->history++;
     }
     o->cycles+=mail->cycles;
     return 0;
+fail:
+    o->target->poisoned=1;
+    return -1;
 }
 
 static int official_record(struct official *o,uint32_t pos)
 {
     if(!pos || pos>=o->io->max_ctx || o->history!=pos-1) return -1;
-    const uint64_t active=o->layout.region[G48_KV0].addr-o->io->pool.address;
-    const uint64_t shadow=o->layout.region[G48_KV1].addr-o->io->pool.address;
+    const uint64_t active=draft_kv_offset(o,o->kv_bank);
+    const uint64_t shadow=draft_kv_offset(o,o->kv_bank^1u);
     /* Signed RTL uses the absolute RoPE position for the shadow write.
      * It reads active history as a compact zero-based array. */
     if(timed_pool_copy(o->io,shadow+pos*(uint64_t)KV_RECORD,
@@ -234,7 +276,7 @@ static int official_repair(struct official *o,uint32_t token,uint32_t pos,unsign
 {
     struct g44_mail mail;
     const uint64_t before=monotonic_ns();
-    const int rc=official_job(o,token,pos,tap,&mail,0) || official_record(o,pos);
+    const int rc=official_job(o,token,pos,tap,&mail,0) || (!o->native_kv && official_record(o,pos));
     o->repair_ns+=monotonic_ns()-before;
     return rc?-1:0;
 }

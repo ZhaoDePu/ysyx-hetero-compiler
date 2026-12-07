@@ -224,6 +224,25 @@ int g44_companion(struct g44_board *b,struct g3_program *p,uint32_t token,
     return run_case(b,p,&token,1,(unsigned)!!head,1,history,NULL,NULL,out);
 }
 
+int g50_publish_kv(struct g44_board *b,const struct g44_mail *mail)
+{
+    if(!b || !mail || !(b->caps&G3_CAP_GQA_KV_ONLY) || b->poisoned) return -1;
+    const uint32_t status=rd(b,G44_STATUS);
+    const uint32_t drained=G44_IDLE|G44_DONE|G44_ALL_B;
+    const unsigned original=bank_word(b->bank);
+    if((status&(drained|G44_RUNNING|G44_FAULT))!=drained ||
+       ((status>>8)&255u)!=(b->epoch&255u) || ((status>>16)&255u)!=1 ||
+       rd(b,G44_MBX)!=mail->header || rd(b,G44_ERROR) || rd(b,G44_BANK)!=original)
+        return cancel(b);
+    /* Publishing a companion cache cannot swap the target DN/Conv pair. */
+    wr(b,G44_BANK,original^12u);
+    if(rd(b,G44_BANK)!=(original^12u) || rd(b,G44_ERROR)){
+        b->poisoned=1;
+        return -1;
+    }
+    return 0;
+}
+
 int g44_case(struct g44_board *b,struct g3_program *p,const uint32_t *input,
              unsigned prefix,unsigned head,struct g44_mail *out)
 {
