@@ -140,6 +140,25 @@ static int mailbox(struct g44_board *b,unsigned m,unsigned prefix,int head,struc
     return cancel(b);
 }
 
+uint32_t g49_timeout(uint32_t override,uint32_t history,unsigned slots)
+{
+    if(override) return override;
+    const uint64_t cycles=UINT64_C(300000000)+UINT64_C(80000)*history*slots;
+    return cycles>UINT32_MAX?UINT32_MAX:(uint32_t)cycles;
+}
+
+void g49_account(struct g49_ledger *ledger,const uint32_t *before,
+                 const struct g44_mail *mail,enum g49_role role)
+{
+    for(unsigned i=0;i<6;i++) for(unsigned j=0;j<4;j++){
+        const uint32_t after=mail->counters[i][j];
+        if(i<3 && j==3) ledger->counters[i][j]=after; /* HP high-water mark */
+        else ledger->counters[i][j]+=(uint32_t)(after-before[4*i+j]);
+    }
+    ledger->cycles[role]+=mail->cycles;
+    ledger->jobs++;
+}
+
 static int run_case(struct g44_board *b,struct g3_program *p,const uint32_t *input,
                     unsigned prefix,unsigned head,unsigned reply,uint32_t history,
                     g44_arm_fn arm,void *ctx,struct g44_mail *out)
@@ -160,6 +179,7 @@ static int run_case(struct g44_board *b,struct g3_program *p,const uint32_t *inp
             if(record[0]==2 || record[0]==4 || record[0]==6) record[7]&=0x0d;
         }
     }
+    const uint64_t start=b->clock_ns?b->clock_ns():0;
     if(b->io.stage(b->io.opaque,input,p->m,b->position,prefix?b->bank:2u)) return -1;
     if(g44_load_tcm(b,p->bytes,p->size)) return -1;
     b->epoch++;
@@ -170,10 +190,23 @@ static int run_case(struct g44_board *b,struct g3_program *p,const uint32_t *inp
     wr(b,G44_SEQ,b->position);
     wr(b,G44_CONTEXT,history);
     wr(b,G44_BANK,bank_word(b->bank));
-    wr(b,G44_TIMEOUT,b->timeout_cycles);
+    const uint32_t timeout=g49_timeout(b->timeout_cycles,history,p->m);
+    wr(b,G44_TIMEOUT,timeout);
     if(arm && arm(ctx)) return -1;
+    uint32_t before[24];
+    if(b->ledger) for(unsigned i=0;i<24;i++) before[i]=rd(b,G44_COUNTERS+4*i);
     wr(b,G44_CTRL,G44_START);
-    return mailbox(b,p->m,reply,(int)head,out);
+    const uint32_t original=b->poll_limit;
+    /* The Linux polling delay is 50 us at the signed tile frequency. */
+    if(!b->timeout_cycles && b->poll_limit<timeout/8333u+1000u)
+        b->poll_limit=timeout/8333u+1000u;
+    const int result=mailbox(b,p->m,reply,(int)head,out);
+    b->poll_limit=original;
+    if(!result && b->ledger){
+        g49_account(b->ledger,before,out,b->role);
+        if(b->clock_ns) b->ledger->elapsed_ns[b->role]+=b->clock_ns()-start;
+    }
+    return result;
 }
 
 int g44_case_ex(struct g44_board *b,struct g3_program *p,const uint32_t *input,
@@ -184,10 +217,11 @@ int g44_case_ex(struct g44_board *b,struct g3_program *p,const uint32_t *input,
 }
 
 int g44_companion(struct g44_board *b,struct g3_program *p,uint32_t token,
-                  int head,struct g44_mail *out)
+                  int head,uint32_t history,struct g44_mail *out)
 {
-    if(!b || !p || p->m!=1 || !b->position || token>=G3_VOCAB) return -1;
-    return run_case(b,p,&token,1,(unsigned)!!head,1,b->position-1,NULL,NULL,out);
+    if(!b || !p || p->m!=1 || !b->position || history>=b->position ||
+       token>=G3_VOCAB) return -1;
+    return run_case(b,p,&token,1,(unsigned)!!head,1,history,NULL,NULL,out);
 }
 
 int g44_case(struct g44_board *b,struct g3_program *p,const uint32_t *input,

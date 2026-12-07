@@ -72,13 +72,14 @@ static int telemetry(struct app *a,unsigned tokens,double prefill,double decode)
 {
     struct chat_stats s={0};
     a->backend->measure(a->backend->ctx,&s);
-    const uint32_t tc=s.counters[5][0],dne=s.counters[5][1],gqa=s.counters[5][2];
+    const uint64_t tc=s.counters[5][0],dne=s.counters[5][1],gqa=s.counters[5][2];
     const double tps=decode>0?(double)tokens/decode:0;
     if(fprintf(a->out,"prefill %.2f ms, decode %.3f tok/s (%u tokens, gen3-%s-m1)\n"
-               "z15 wall=%" PRIu64 " npu_attn=%u vpu=%u gpu=%u dma_bytes=%" PRIu64
+               "z15 wall=%" PRIu64 " npu_attn=%" PRIu64 " vpu=%" PRIu64 " gpu=%" PRIu64 " dma_bytes=%" PRIu64
                " ddr_high_water=%" PRIu64 " ERROR=%u\n"
-               "gen3 perf wall=%" PRIu64 " tc=%u dne=%u vpu_gqa=%u wse_hol=%u hp0=%u hp1=%u"
-               " hp3=%u axi_b=%u pos=%u ctx=%u mode=%s",
+               "gen3 perf wall=%" PRIu64 " tc=%" PRIu64 " dne=%" PRIu64 " vpu_gqa=%" PRIu64
+               " wse_hol=%" PRIu64 " hp0=%" PRIu64 " hp1=%" PRIu64 " hp3=%" PRIu64
+               " axi_b=%" PRIu64 " pos=%u ctx=%u mode=%s",
                prefill*1000,tps,tokens,a->mode,s.wall,gqa,dne,tc,s.dma_bytes,
                a->backend->pool_bytes,s.error,s.wall,tc,dne,gqa,s.counters[4][0],
                s.counters[0][3],s.counters[1][3],s.counters[2][3],s.counters[3][2],
@@ -89,7 +90,7 @@ static int telemetry(struct app *a,unsigned tokens,double prefill,double decode)
                a->rounds?(double)a->accepted/a->rounds:0.0,a->replays)<0) return -1;
     if(a->backend->prefill_chunk>1 &&
        fprintf(a->out," prefill_chunk=%u",a->backend->prefill_chunk)<0) return -1;
-    return send_text(a->out,"\n");
+    return send_text(a->out,"\n") || (a->backend->report && a->backend->report(a->backend->ctx,prefill*1000));
 }
 
 static int turn(struct app *a,const uint8_t *s,size_t len)
@@ -162,10 +163,12 @@ static int turn(struct app *a,const uint8_t *s,size_t len)
             written++;
         }
         next=result[granted-1];
-        a->rounds++;
-        a->accepted+=granted;
-        a->replays+=replays;
-        speculative_seconds+=now()-verify_start;
+        if(!a->backend->last_spec || *a->backend->last_spec){
+            a->rounds++;
+            a->accepted+=granted;
+            a->replays+=replays;
+            speculative_seconds+=now()-verify_start;
+        }
         if(a->backend->tune_mtp && single_seconds>0 &&
            speculative_seconds>a->accepted*single_seconds)
             pause_speculation=1;

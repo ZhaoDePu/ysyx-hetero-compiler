@@ -19,8 +19,9 @@ struct hardware {
     struct mtp_plans plans;
     struct official official;
     uint8_t image[G3_MAX_IMAGE];
-    uint32_t before[6][4];
-    uint64_t wall;
+    FILE *json;
+    unsigned switches_at_turn;
+    double mhz;
     int attached;
 };
 
@@ -41,10 +42,11 @@ static int hw_close(struct hardware *h)
 {
     const int rc=h->attached?drained(h):0;
     if(rc) fputs("Gen3 cancel/drain timed out. Board session must keep the overlay loaded.\n",stderr);
+    const int json_error=h->json?fclose(h->json):0;
     close_map(&h->io.bond);
     close_map(&h->io.pool);
     close_map(&h->io.control);
-    return rc;
+    return rc || json_error;
 }
 
 static int span_overlap(const struct mapping *x,const struct mapping *y)
@@ -105,10 +107,17 @@ static int hw_open(struct hardware *h,struct chat_backend *backend,const struct 
         return -1;
     }
     h->attached=1;
+    h->device.ledger=&io->ledger;
+    h->device.clock_ns=monotonic_ns;
+    h->mhz=v->mhz;
+    if(v->telemetry_json && !(h->json=fopen(v->telemetry_json,"a"))){
+        perror(v->telemetry_json);
+        return -1;
+    }
     const uint32_t need=63u|((h->program.flags&1u)?1u<<11:0)|(plan_m>1?G44_CAP_MTP:0);
     for(unsigned i=0;i<4;i++){
         tcm[0x3b1c+i]=(uint8_t)(need>>(8*i));
-        tcm[0x3b20+i]=(uint8_t)(v->timeout_cycles>>(8*i));
+        tcm[0x3b20+i]=(uint8_t)(g49_timeout(v->timeout_cycles,0,1)>>(8*i));
     }
     if(g44_load_tcm(&h->device,tcm,sizeof(tcm))) return -1;
     if(use_official && official_open(&h->official,io,&h->device,v,&h->plans,plan_m)){
@@ -122,7 +131,8 @@ static int hw_open(struct hardware *h,struct chat_backend *backend,const struct 
     backend->limit=io->max_ctx;
     backend->mtp=mtp;
     backend->prefill_chunk=prefill;
-    backend->tune_mtp=!backend->official && actual==DRAFT_AUTO;
+    backend->last_spec=backend->official?&h->official.last_spec:NULL;
+    backend->tune_mtp=!backend->official && actual==DRAFT_AUTO && v->mtp_mode==MTP_AUTO;
     for(unsigned i=0;i<G44_REGIONS;i++){
         const uint64_t end=io->offset[i]+io->size[i];
         if(end>backend->pool_bytes) backend->pool_bytes=end;
@@ -144,7 +154,6 @@ static int hw_step(void *ctx,uint32_t token,uint32_t *next)
                 h->device.position,read_reg(&h->io,G44_STATUS),read_reg(&h->io,G44_ERROR));
         return -1;
     }
-    h->wall+=m.cycles;
     *next=out[0];
     return 0;
 }
@@ -159,7 +168,6 @@ static int hw_prefill(void *ctx,const uint32_t *tokens,unsigned slots,uint32_t *
                 h->device.position,slots,read_reg(&h->io,G44_STATUS),read_reg(&h->io,G44_ERROR));
         return -1;
     }
-    h->wall+=mail.cycles;
     return 0;
 }
 
@@ -170,7 +178,7 @@ static int hw_batch(void *ctx,uint32_t token,const uint32_t *draft,unsigned coun
     struct g44_mail mail;
     if(h->official.enabled){
         *replays=0;
-        return official_batch(&h->official,token,out,delivered,&mail);
+        return official_decode(&h->official,token,out,delivered,&mail);
     }
     h->device.next=token;
     if(interrupted || g44_optimistic(&h->device,h->plans.by_m,draft,count,out,delivered,replays,&mail)){
@@ -178,7 +186,6 @@ static int hw_batch(void *ctx,uint32_t token,const uint32_t *draft,unsigned coun
                 h->device.position,read_reg(&h->io,G44_STATUS),read_reg(&h->io,G44_ERROR));
         return -1;
     }
-    h->wall+=mail.cycles;
     return 0;
 }
 
@@ -202,31 +209,36 @@ static int hw_begin(void *ctx,const uint8_t *s,size_t n,unsigned prefill)
     (void)n;
     (void)prefill;
     if(interrupted || drained(h)) return -1;
-    for(unsigned i=0;i<6;i++) for(unsigned j=0;j<4;j++)
-        h->before[i][j]=read_reg(&h->io,G44_COUNTERS+16*i+4*j);
-    h->wall=0;
-    h->official.cycles=0;
+    memset(&h->io.ledger,0,sizeof(h->io.ledger));
+    h->io.host_sync_ns=h->io.target_copy_bytes=0;
+    h->switches_at_turn=h->official.control.switches;
     return 0;
 }
 
 static void hw_measure(void *ctx,struct chat_stats *s)
 {
     struct hardware *h=ctx;
-    s->wall=h->wall+h->official.cycles;
+    const struct g49_ledger *l=&h->io.ledger;
+    s->wall=l->cycles[G49_TARGET]+l->cycles[G49_DRAFT]+l->cycles[G49_REPAIR];
     s->error=read_reg(&h->io,G44_ERROR);
     /* HP max-in-flight registers are reset-domain high-water marks. The FPGA
      * counter-clear command does not reset them. The other 21 are counters. */
-    for(unsigned i=0;i<6;i++) for(unsigned j=0;j<4;j++){
-        const uint32_t value=read_reg(&h->io,G44_COUNTERS+16*i+4*j);
-        s->counters[i][j]=i<3 && j==3?value:value-h->before[i][j];
-    }
+    memcpy(s->counters,l->counters,sizeof(s->counters));
+    for(unsigned i=0;i<3;i++) s->counters[i][3]=read_reg(&h->io,G44_COUNTERS+16*i+12);
     /* The write-side ABI has no WREADY event count or byte enables.
      * Report 128-bit read transfers plus a write-valid upper bound. */
     s->dma_bytes=16*(uint64_t)s->counters[3][1];
     for(unsigned i=0;i<3;i++){
-        const uint32_t valid=s->counters[i][1],stall=s->counters[i][2];
+        const uint64_t valid=s->counters[i][1],stall=s->counters[i][2];
         if(stall<=valid) s->dma_bytes+=16*(uint64_t)(valid-stall);
     }
+}
+
+static int hw_report(void *ctx,double prefill_ms)
+{
+    struct hardware *h=ctx;
+    return report_json(h->json,&h->io,prefill_ms,h->official.control.switches-h->switches_at_turn,
+                       h->device.position,h->mhz);
 }
 
 struct mock {
@@ -363,7 +375,7 @@ static void oracle_measure(void *c,struct chat_stats *s) { (void)c;(void)s; }
 static int chat_args(int argc,char **argv,struct chat_options *o)
 {
     *o=(struct chat_options){.hw={.uio="/dev/uio6",.bond="/dev/uio1",
-        .timeout_cycles=50000000,.poll_limit=40000},.mode="single",.max_new=64};
+        .mhz=166.665,.poll_limit=40000},.mode="single",.max_new=64};
     for(int i=1;i<argc;i++){
         const char *arg=argv[i];
         if(!strcmp(arg,"--mock")){ o->mock=1;continue; }
@@ -381,6 +393,8 @@ static int chat_args(int argc,char **argv,struct chat_options *o)
         else if(!strcmp(arg,"--tokenizer")) o->tokenizer=v;
         else if(!strcmp(arg,"--plan-mode") && (!strcmp(v,"single") || !strcmp(v,"dual"))) o->mode=v;
         else if(!strcmp(arg,"--think") && (!strcmp(v,"on") || !strcmp(v,"off"))) o->think=!strcmp(v,"on");
+        else if(!strcmp(arg,"--telemetry-json")) o->hw.telemetry_json=v;
+        else if(!strcmp(arg,"--mtp-mode")){ if(mtp_policy_parse(v,&o->hw.mtp_mode)) return -1; }
         else if(!strcmp(arg,"--draft")){ if(draft_parse(v,&o->hw.draft)) return -1; }
         else if(!strcmp(arg,"--prefill-chunk")){
             if(g44_prefill_option(v,&o->hw.prefill_chunk)) return -1;
@@ -401,6 +415,11 @@ static int chat_args(int argc,char **argv,struct chat_options *o)
             uint64_t build;
             if(number(v,&build) || !build || build>UINT32_MAX) return -1;
             o->hw.p5m2_build=(uint32_t)build;
+        }else if(!strcmp(arg,"--freq-mhz")){
+            char *end;
+            const double mhz=strtod(v,&end);
+            if(end==v || *end || !(mhz>=1 && mhz<=2000)) return -1;
+            o->hw.mhz=mhz;
         }else if(!strcmp(arg,"--timeout-cycles")){
             uint64_t cycles;
             if(number(v,&cycles) || !cycles || cycles>UINT32_MAX) return -1;
@@ -448,6 +467,7 @@ static void usage(FILE *out)
           "          [--model 0.8B|2B] [--max-ctx 128|512|1024|2048] [--timeout-cycles N]\n"
           "          [--prefill-chunk auto|1|2|4]\n"
           "          [--mtp 1|2|3|4] [--draft auto|ngram|mtp|off] [--p5m2-build ID] [--official-mtp-dir DIRECTORY]\n"
+          "          [--mtp-mode auto|always|off] [--telemetry-json FILE] [--freq-mhz MHz]\n"
           "          Start with --mock to run without a board.\n",out);
 }
 
@@ -483,19 +503,19 @@ int main(int argc,char **argv)
     const char *q=getenv("CHAT_ORACLE_QUERY"),*r=getenv("CHAT_ORACLE_REPLY");
     if(q && r){
         struct oracle oracle={fdopen(atoi(q),"w"),fdopen(atoi(r),"r")};
-        api=(struct chat_backend){&oracle,oracle_step,oracle_reset,oracle_begin,oracle_measure,0,mock_ctx,supported_mtp(o.hw.mtp,G44_CAP_MTP,o.hw.draft),g44_prefill_limit(o.hw.prefill_chunk,G44_CAP_MTP),o.hw.draft==DRAFT_AUTO,oracle_batch,oracle_prefill,0};
+        api=(struct chat_backend){&oracle,oracle_step,oracle_reset,oracle_begin,oracle_measure,0,mock_ctx,supported_mtp(o.hw.mtp,G44_CAP_MTP,o.hw.draft),g44_prefill_limit(o.hw.prefill_chunk,G44_CAP_MTP),o.hw.draft==DRAFT_AUTO,oracle_batch,oracle_prefill,0,NULL,NULL};
         rc=!oracle.query || !oracle.reply ? -1:chat_session(&bpe,&api,stdin,stdout,o.max_new,o.think,o.mode);
         if(oracle.query) fclose(oracle.query);
         if(oracle.reply) fclose(oracle.reply);
     }else
 #endif
     if(o.mock){
-        const int mock_official=o.hw.mtp==2 && o.hw.draft==DRAFT_MTP;
+        const int mock_official=o.hw.mtp_mode!=MTP_OFF && o.hw.mtp==2 && o.hw.draft==DRAFT_MTP;
         api=(struct chat_backend){&m,mock_step,mock_reset,mock_begin,mock_measure,mock_pool(&o,mock_ctx),mock_ctx,
-                                  supported_mtp(o.hw.mtp,G44_CAP_MTP,o.hw.draft),g44_prefill_limit(o.hw.prefill_chunk,G44_CAP_MTP),o.hw.draft==DRAFT_AUTO,mock_official?mock_official_batch:mock_batch,mock_prefill,mock_official};
+                                  o.hw.mtp_mode==MTP_OFF?1:supported_mtp(o.hw.mtp,G44_CAP_MTP,o.hw.draft),g44_prefill_limit(o.hw.prefill_chunk,G44_CAP_MTP),o.hw.draft==DRAFT_AUTO && o.hw.mtp_mode==MTP_AUTO,mock_official?mock_official_batch:mock_batch,mock_prefill,mock_official,NULL,NULL};
         rc=chat_session(&bpe,&api,stdin,stdout,o.max_new,o.think,o.mode);
     }else{
-        api=(struct chat_backend){&h,hw_step,hw_reset,hw_begin,hw_measure,0,0,1,1,0,hw_batch,hw_prefill,0};
+        api=(struct chat_backend){&h,hw_step,hw_reset,hw_begin,hw_measure,0,0,1,1,0,hw_batch,hw_prefill,0,NULL,hw_report};
         rc=hw_open(&h,&api,&o);
         if(!rc) rc=chat_session(&bpe,&api,stdin,stdout,o.max_new,o.think,o.mode);
         if(hw_close(&h)) rc=-1;

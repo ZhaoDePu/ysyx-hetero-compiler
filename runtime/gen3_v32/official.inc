@@ -18,12 +18,15 @@ struct official {
     uint32_t ids[SHORTLIST];
     uint32_t history,trial_pos;
     unsigned tap_slot;
-    uint64_t cycles;
+    uint64_t cycles,repair_ns;
+    struct mtp_control control;
+    int last_spec;
     int enabled;
 };
 
 static unsigned effective_mtp(const struct options *o,uint32_t caps,uint32_t build)
 {
+    if(o->mtp_mode==MTP_OFF) return 1;
     unsigned m=o->mtp;
     if(!m && !o->drafts && !o->input && !o->fp16 &&
        (o->draft==DRAFT_AUTO || o->draft==DRAFT_MTP) &&
@@ -48,8 +51,11 @@ static int asset(char path[4096],const char *dir,const char *name)
 static int official_store(void *ctx,const uint8_t data[64])
 {
     struct official *o=ctx;
-    return pool_transfer(o->io,o->layout.region[G48_PFX_PAGE].addr-o->io->pool.address,
-                         64,POOL_WRITE,(void *)data,NULL);
+    const uint64_t before=monotonic_ns();
+    const int rc=pool_transfer(o->io,o->layout.region[G48_PFX_PAGE].addr-o->io->pool.address,
+                               64,POOL_WRITE,(void *)data,NULL);
+    o->io->host_sync_ns+=monotonic_ns()-before;
+    return rc;
 }
 
 static int official_clear(struct official *o)
@@ -65,6 +71,8 @@ static int official_clear(struct official *o)
     o->tap_slot=0;
     o->trial_pos=0;
     o->history=0;
+    const enum mtp_policy policy=o->control.policy;
+    o->control=(struct mtp_control){.policy=policy};
     return 0;
 }
 
@@ -118,6 +126,7 @@ static int official_open(struct official *o,struct linux_io *io,struct g44_board
     size_t n;
     o->io=io;
     o->target=b;
+    o->control.policy=options->mtp_mode;
     if(options->official_dir){
         if(strlen(options->official_dir)>=sizeof(dir)) return -1;
         strcpy(dir,options->official_dir);
@@ -193,7 +202,12 @@ static int official_job(struct official *o,uint32_t token,uint32_t pos,unsigned 
     job.position=pos;
     job.bank=0;
     job.io.stage=official_staged;
-    const int rc=g44_companion(&job,p,token,head,mail);
+    job.role=head?G49_DRAFT:G49_REPAIR;
+    /* Repair does not consume attention output. Only the independently
+     * generated K/V record is committed. A real old record is staged at
+     * history index zero when one is available, never at a fake position. */
+    const uint32_t history=head?pos-1:(uint32_t)(pos>1);
+    const int rc=g44_companion(&job,p,token,head,history,mail);
     o->target->epoch=job.epoch;
     if(rc){
         o->target->poisoned=1;
@@ -210,7 +224,7 @@ static int official_record(struct official *o,uint32_t pos)
     const uint64_t shadow=o->layout.region[G48_KV1].addr-o->io->pool.address;
     /* Signed RTL uses the absolute RoPE position for the shadow write.
      * It reads active history as a compact zero-based array. */
-    if(pool_copy(o->io,shadow+pos*(uint64_t)KV_RECORD,
+    if(timed_pool_copy(o->io,shadow+pos*(uint64_t)KV_RECORD,
                 active+(pos-1)*(uint64_t)KV_RECORD,KV_RECORD)) return -1;
     o->history++;
     return 0;
@@ -219,7 +233,10 @@ static int official_record(struct official *o,uint32_t pos)
 static int official_repair(struct official *o,uint32_t token,uint32_t pos,unsigned tap)
 {
     struct g44_mail mail;
-    return official_job(o,token,pos,tap,&mail,0) || official_record(o,pos)?-1:0;
+    const uint64_t before=monotonic_ns();
+    const int rc=official_job(o,token,pos,tap,&mail,0) || official_record(o,pos);
+    o->repair_ns+=monotonic_ns()-before;
+    return rc?-1:0;
 }
 
 static int official_prefill(struct official *o,const uint32_t *tokens,unsigned slots,uint32_t *next,
@@ -292,4 +309,28 @@ static int official_batch(struct official *o,uint32_t seed,uint32_t out[4],
 fail:
     o->target->poisoned=1;
     return -1;
+}
+
+static int official_decode(struct official *o,uint32_t seed,uint32_t out[4],
+                           unsigned *delivered,struct g44_mail *mail)
+{
+    const uint32_t pos=o->target->position;
+    const int can_pair=pos && o->target->max_ctx-pos>=2;
+    const int spec=can_pair && mtp_choose(&o->control,o->io->hidden,pos);
+    const uint64_t start=monotonic_ns(),repair_start=o->repair_ns;
+    o->last_spec=spec;
+    int rc;
+    if(spec){
+        rc=official_batch(o,seed,out,delivered,mail);
+    }else{
+        *delivered=1;
+        rc=official_prefill(o,&seed,1,out,mail);
+    }
+    uint64_t elapsed=monotonic_ns()-start;
+    /* Compare with M=1 target plus its normal host costs. Continued draft
+     * cache warming is an adaptive-mode cost, not part of pure M=1. */
+    if(!spec && o->repair_ns-repair_start<elapsed) elapsed-=o->repair_ns-repair_start;
+    if(!rc && can_pair)
+        mtp_observe(&o->control,o->io->hidden,pos,spec,*delivered,elapsed/1e6);
+    return rc;
 }

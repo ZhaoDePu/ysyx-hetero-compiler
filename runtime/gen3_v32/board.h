@@ -35,6 +35,13 @@ struct g44_io {
     void (*pause)(void *);
     int (*stage)(void *,const uint32_t *,unsigned,unsigned,unsigned);
 };
+enum g49_role { G49_TARGET,G49_DRAFT,G49_REPAIR,G49_ROLES };
+struct g49_ledger {
+    uint64_t counters[6][4],cycles[G49_ROLES],elapsed_ns[G49_ROLES],jobs;
+};
+uint32_t g49_timeout(uint32_t override,uint32_t history,unsigned slots);
+void g49_account(struct g49_ledger *,const uint32_t *,const struct g44_mail *,enum g49_role);
+
 struct g44_board {
     struct g44_io io;
     struct g44_span regions[G44_REGIONS];
@@ -42,6 +49,9 @@ struct g44_board {
     uint16_t epoch;
     unsigned bank;
     int poisoned;
+    struct g49_ledger *ledger;
+    uint64_t (*clock_ns)(void);
+    enum g49_role role;
 };
 int g44_open(struct g44_board *,const struct g44_io *,const struct g44_span[G44_REGIONS],
              uint32_t hidden,uint32_t max_ctx,uint32_t timeout,uint32_t polls,uint32_t token);
@@ -52,7 +62,7 @@ int g44_case_ex(struct g44_board *,struct g3_program *,const uint32_t *,unsigned
                 unsigned,g44_arm_fn,void *,struct g44_mail *);
 int g44_case(struct g44_board *,struct g3_program *,const uint32_t *,unsigned,unsigned,
              struct g44_mail *);
-int g44_companion(struct g44_board *,struct g3_program *,uint32_t,int,struct g44_mail *);
+int g44_companion(struct g44_board *,struct g3_program *,uint32_t,int,uint32_t,struct g44_mail *);
 int g44_step(struct g44_board *,struct g3_program *,const uint32_t *,unsigned,
              uint32_t[4],unsigned *,struct g44_mail *);
 int g44_prefill(struct g44_board *,struct g3_program *,const uint32_t *,uint32_t *,struct g44_mail *);

@@ -9,7 +9,8 @@
 
 struct chat_stats {
     uint64_t wall, dma_bytes;
-    uint32_t counters[6][4], error;
+    uint64_t counters[6][4];
+    uint32_t error;
 };
 
 struct chat_backend {
@@ -25,6 +26,8 @@ struct chat_backend {
     int (*batch)(void *,uint32_t,const uint32_t *,unsigned,uint32_t[4],unsigned *,unsigned *);
     int (*prefill)(void *,const uint32_t *,unsigned,uint32_t *);
     int official;
+    const int *last_spec;
+    int (*report)(void *,double);
 };
 
 static inline int chat_context_supported(unsigned ctx)

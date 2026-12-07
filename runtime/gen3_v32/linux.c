@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "board.h"
+#include "adaptive.h"
 #include "draft.h"
 #include "pfx.h"
 #include "../include/valence_cbuf_high_uapi.h"
@@ -34,6 +35,9 @@ struct linux_io {
     uint64_t offset[G44_REGIONS],size[G44_REGIONS];
     unsigned head_w,head_meta,hidden,max_ctx;
     const char *input_file;
+    struct g49_ledger ledger;
+    uint32_t kv_valid[2];
+    uint64_t target_copy_bytes,host_sync_ns;
 };
 struct options {
     const char *uio,*bond,*pool,*program,*tcm,*w4,*meta,*aux,*fp16,*drafts,*input,*official_dir;
@@ -42,6 +46,8 @@ struct options {
     unsigned mtp,prefill_chunk;
     const char *prompt_tokens;
     enum draft_mode draft;
+    enum mtp_policy mtp_mode;
+    const char *telemetry_json;
 };
 
 static volatile sig_atomic_t interrupted;
@@ -286,6 +292,62 @@ static int stage_embedding(const struct linux_io *b,volatile uint32_t *out,uint3
     return 0;
 }
 
+static uint64_t monotonic_ns(void)
+{
+    struct timespec t;
+    if(clock_gettime(CLOCK_MONOTONIC,&t)) return 0;
+    return (uint64_t)t.tv_sec*UINT64_C(1000000000)+(uint64_t)t.tv_nsec;
+}
+
+static int timed_pool_copy(struct linux_io *b,uint64_t from,uint64_t to,size_t bytes)
+{
+    const uint64_t before=monotonic_ns();
+    const int rc=pool_copy(b,from,to,bytes);
+    b->host_sync_ns+=monotonic_ns()-before;
+    return rc;
+}
+
+static int target_mirror(struct linux_io *b,unsigned active,uint32_t pos)
+{
+    if(active>=2 || pos>b->max_ctx) return -1;
+    const unsigned shadow=active^1u;
+    const uint32_t from_pos=b->kv_valid[shadow];
+    if(from_pos>pos || pos-from_pos>4 || b->kv_valid[active]>pos) return -1;
+    if(from_pos!=pos){
+        const size_t bytes=(size_t)(pos-from_pos)*KV_RECORD;
+        for(unsigned layer=0;layer<6;layer++){
+            const uint64_t bias=((uint64_t)layer*b->max_ctx+from_pos)*KV_RECORD;
+            if(timed_pool_copy(b,b->offset[G44_KV0+active]+bias,
+                                b->offset[G44_KV0+shadow]+bias,bytes)) return -1;
+            b->target_copy_bytes+=bytes;
+        }
+    }
+    /* The current active bank was published only after all B responses.
+     * A rejected suffix may exist beyond pos and remains outside the cursor. */
+    b->kv_valid[active]=b->kv_valid[shadow]=pos;
+    return 0;
+}
+
+static int report_json(FILE *out,const struct linux_io *io,double prefill,
+                       unsigned switches,unsigned position,double mhz)
+{
+    if(!out) return 0;
+    const struct g49_ledger *l=&io->ledger;
+    const double per_ms=mhz*1000;
+    return fprintf(out,"{\"pos\":%u,\"prefill_ms\":%.3f,\"target_pl_ms\":%.3f,"
+                       "\"draft_pl_ms\":%.3f,\"repair_pl_ms\":%.3f,\"host_sync_ms\":%.3f,"
+                       "\"target_wall_ms\":%.3f,\"draft_wall_ms\":%.3f,\"repair_wall_ms\":%.3f,"
+                       "\"mtp_mode_switches\":%u,\"kv_sync_bytes\":%" PRIu64 ",\"jobs\":%" PRIu64 ","
+                       "\"hw_cycles_u64\":{\"wall\":%" PRIu64 ",\"tc\":%" PRIu64
+                       ",\"dne\":%" PRIu64 ",\"vpu_gqa\":%" PRIu64 ",\"wse_hol\":%" PRIu64 "}}\n",
+                   position,prefill,l->cycles[G49_TARGET]/per_ms,l->cycles[G49_DRAFT]/per_ms,
+                   l->cycles[G49_REPAIR]/per_ms,io->host_sync_ns/1e6,
+                   l->elapsed_ns[G49_TARGET]/1e6,l->elapsed_ns[G49_DRAFT]/1e6,l->elapsed_ns[G49_REPAIR]/1e6,
+                   switches,io->target_copy_bytes,l->jobs,
+                   l->cycles[G49_TARGET]+l->cycles[G49_DRAFT]+l->cycles[G49_REPAIR],
+                   l->counters[5][0],l->counters[5][1],l->counters[5][2],l->counters[4][0])<0 || fflush(out);
+}
+
 static int stage(void *ctx,const uint32_t *tokens,unsigned m,unsigned position,unsigned commit_bank)
 {
     struct linux_io *b=ctx;
@@ -307,18 +369,7 @@ static int stage(void *ctx,const uint32_t *tokens,unsigned m,unsigned position,u
         }
     }
     __sync_synchronize();
-    /* Committed GQA writes only current KV records. Preserve prior rows when
-     * flipping banks, including rows written by the preceding hardware job. */
-    if(commit_bank<2 && position) {
-        const size_t bytes=(size_t)position*KV_RECORD;
-        for(unsigned layer=0;layer<6;layer++){
-            const uint64_t bias=(uint64_t)layer*b->max_ctx*KV_RECORD;
-            const uint64_t from=b->offset[G44_KV0+commit_bank]+bias;
-            const uint64_t to=b->offset[G44_KV0+(commit_bank^1u)]+bias;
-            if(pool_copy(b,from,to,bytes)) return -1;
-        }
-    }
-    return 0;
+    return commit_bank<2?target_mirror(b,commit_bank,position):0;
 }
 
 static int read_file(const char *file,uint8_t *buffer,size_t cap,size_t *length)
@@ -348,10 +399,11 @@ static int load_pool(struct linux_io *b,const char *name,unsigned i)
     return bad || closed ? -1:0;
 }
 
-static int clear_state(const struct linux_io *b)
+static int clear_state(struct linux_io *b)
 {
     for(unsigned i=G44_STATE0;i<=G44_KV1;i++)
         if(pool_transfer(b,b->offset[i],(size_t)b->size[i],POOL_ZERO,NULL,NULL)) return -1;
+    b->kv_valid[0]=b->kv_valid[1]=0;
     return 0;
 }
 
@@ -509,7 +561,8 @@ static enum draft_mode select_draft(unsigned m,enum draft_mode option,int offici
     return option;
 }
 
-static void show(const struct g44_mail *m,double mhz)
+static void show(const struct g44_mail *m,double mhz,const struct g49_ledger *total,
+                 const struct g49_ledger *before)
 {
     static const char *const units[6]={"HP0","HP1","HP3","HP3_WR","WSE_FIFO","ENGINE_BUSY"};
     static const char *const labels[6][4]={
@@ -528,14 +581,17 @@ static void show(const struct g44_mail *m,double mhz)
         printf("top16[%u]=%" PRIu32 " score=%" PRId32 "\n",i,m->top_ids[i],(int32_t)m->top_scores[i]);
     for(unsigned i=0;i<6;i++){
         printf("%s",units[i]);
-        for(unsigned j=0;j<4;j++) printf(" %s=%" PRIu32,labels[i][j],m->counters[i][j]);
+        for(unsigned j=0;j<4;j++){
+            const uint64_t value=total->counters[i][j];
+            printf(" %s=%" PRIu64,labels[i][j],i<3 && j==3?value:value-before->counters[i][j]);
+        }
         puts("");
     }
 }
 
 static int args(int argc,char **argv,struct options *o)
 {
-    *o=(struct options){.uio="/dev/uio1",.steps=1,.timeout_cycles=50000000,.poll_limit=40000,.mhz=166.665};
+    *o=(struct options){.uio="/dev/uio1",.steps=1,.poll_limit=40000,.mhz=166.665};
     for(int i=1;i<argc;i++){
         const char *k=argv[i];
         if(!strcmp(k,"--probe")) {o->cap_probe=1;continue;}
@@ -554,11 +610,16 @@ static int args(int argc,char **argv,struct options *o)
         else if(!strcmp(k,"--two-stage-fp16")) target=&o->fp16;
         else if(!strcmp(k,"--drafts")) target=&o->drafts;
         else if(!strcmp(k,"--official-mtp-dir")) target=&o->official_dir;
+        else if(!strcmp(k,"--telemetry-json")) target=&o->telemetry_json;
         else if(!strcmp(k,"--prompt-tokens")) target=&o->prompt_tokens;
         else if(!strcmp(k,"--input")) target=&o->input;
         if(target) {*target=v;continue;}
         if(!strcmp(k,"--prefill-chunk")){
             if(g44_prefill_option(v,&o->prefill_chunk)) return -1;
+            continue;
+        }
+        if(!strcmp(k,"--mtp-mode")){
+            if(mtp_policy_parse(v,&o->mtp_mode)) return -1;
             continue;
         }
         if(!strcmp(k,"--draft")){ if(draft_parse(v,&o->draft)) return -1; continue; }
@@ -574,7 +635,7 @@ static int args(int argc,char **argv,struct options *o)
         else if(!strcmp(k,"--p5m2-build")) o->p5m2_build=(uint32_t)val;
         else if(!strcmp(k,"--token")) o->token=(uint32_t)val;
         else if(!strcmp(k,"--steps")) o->steps=(uint32_t)val;
-        else if(!strcmp(k,"--timeout-cycles")) o->timeout_cycles=(uint32_t)val;
+        else if(!strcmp(k,"--timeout-cycles") && val) o->timeout_cycles=(uint32_t)val;
         else if(!strcmp(k,"--poll-limit") && val) o->poll_limit=(uint32_t)val;
         else return -1;
     }
@@ -645,7 +706,7 @@ int main(int argc,char **argv)
     struct g44_io api={&io,read_reg,write_reg,wait_poll,stage};
     uint8_t raw[16384],tcm[16384];
     size_t bytes, tcm_size;
-    FILE *drafts=NULL;
+    FILE *drafts=NULL,*json=NULL;
     int result=1;
     if(open_map(&io.control,o.uio,0) || io.control.address!=BOARD_BASE || io.control.size<G44_CONTROL_BYTES ||
        read_reg(&io,G44_MAGIC)!=G3_MAGIC || read_reg(&io,G44_VERSION)!=G44_ABI){
@@ -670,6 +731,7 @@ int main(int argc,char **argv)
     if(o.cap_probe) {result=0;goto out;}
     if((read_reg(&io,G44_STATUS)&(G44_IDLE|G44_RUNNING|G44_ALL_B))!=(G44_IDLE|G44_ALL_B) ||
        read_file(o.program,raw,sizeof(raw),&bytes) || g44_parse(&program,raw,bytes,caps) ||
+       (o.mtp_mode==MTP_OFF && program.m!=1) ||
        (!!(program.flags&2u)!=!!o.fp16) || ((active_m>1 || o.mtp || o.prompt_tokens) ? program.m!=1 : ((program.m>1)!=!!o.drafts)) ||
        load_mtp_plans(&plans,&program,o.program,plan_m,caps) ||
        read_file(o.tcm,tcm,sizeof(tcm),&tcm_size) || tcm_size!=sizeof(tcm) ||
@@ -691,6 +753,8 @@ int main(int argc,char **argv)
         fputs("physical pool, Bond UIO, auxiliary directory or matrix span check failed\n",stderr);
         goto out;
     }
+    board.ledger=&io.ledger;
+    board.clock_ns=monotonic_ns;
     if(use_official && official_open(&official,&io,&board,&o,&plans,plan_m)){
         if(o.draft==DRAFT_MTP){
             fputs("Signed P5-M2 official MTP assets or cbuf allocation are invalid.\n",stderr);
@@ -704,19 +768,26 @@ int main(int argc,char **argv)
     /* Keep the loaded §9 binding in sync with the selected §5 image. */
     for(unsigned i=0;i<4;i++){
         tcm[0x3b1c+i]=(uint8_t)(need>>(8*i));
-        tcm[0x3b20+i]=(uint8_t)(o.timeout_cycles>>(8*i));
+        tcm[0x3b20+i]=(uint8_t)(g49_timeout(o.timeout_cycles,0,1)>>(8*i));
     }
     if(g44_load_tcm(&board,tcm,sizeof(tcm))) goto out;
     if(o.reset_counters) write_reg(&io,G44_CTRL,G44_RESET);
+    if(o.telemetry_json && !(json=fopen(o.telemetry_json,"a"))){
+        perror(o.telemetry_json);
+        goto out;
+    }
     uint32_t history[2048];
     size_t used=0;
+    const uint64_t prefill_start=monotonic_ns();
     if(o.prompt_tokens && board_prefill(&board,&plans,&official,o.prompt_tokens,prefill,history,&used)){
         fputs("Prompt prefill failed (parse, context or hardware).\n",stderr);
         goto out;
     }
+    const double prefill_ms=o.prompt_tokens?(monotonic_ns()-prefill_start)/1e6:0;
     uint64_t single_cycles=0,batch_cycles=0,batch_tokens=0;
     int pause_ngram=0;
     for(uint32_t i=0;i<o.steps;i++){
+        const struct g49_ledger before_round=io.ledger;
         uint32_t draft[3],tokens[4];
         unsigned count=program.m-1,delivered,replays=0;
         const uint32_t seed=board.next;
@@ -724,11 +795,9 @@ int main(int argc,char **argv)
         int step_result;
         if(official.enabled){
             const uint64_t before=official.cycles;
-            const uint32_t pos=board.position;
-            step_result=official_batch(&official,seed,tokens,&delivered,&mail);
+            step_result=official_decode(&official,seed,tokens,&delivered,&mail);
             if(!step_result){
-                const int paired=pos && board.max_ctx-pos>=2;
-                count=(unsigned)paired;
+                count=(unsigned)official.last_spec;
                 mail.cycles=official.cycles-before;
             }
         }else if(active_m>1){
@@ -756,7 +825,7 @@ int main(int argc,char **argv)
         for(unsigned j=0;j<delivered;j++) printf("token_id=%" PRIu32 "\n",tokens[j]);
         if(active_m>1){
             if(!count) single_cycles=mail.cycles;
-            else if(!official.enabled && !o.drafts && o.draft==DRAFT_AUTO){
+            else if(!official.enabled && !o.drafts && o.draft==DRAFT_AUTO && o.mtp_mode==MTP_AUTO){
                 batch_cycles+=mail.cycles;
                 batch_tokens+=delivered;
                 if(single_cycles && batch_cycles/batch_tokens>single_cycles) pause_ngram=1;
@@ -767,10 +836,11 @@ int main(int argc,char **argv)
             printf("mtp_m=%u mtp_accepted=%u mtp_replays=%u%s\n",count+1,delivered,replays,
                    official.enabled?" mtp_draft=mtp":"");
         }
-        show(&mail,o.mhz);
+        show(&mail,o.mhz,&io.ledger,&before_round);
     }
-    result=0;
+    result=report_json(json,&io,prefill_ms,official.control.switches,board.position,o.mhz)?1:0;
 out:
+    if(json && fclose(json)) result=1;
     if(drafts) fclose(drafts);
     close_map(&io.bond);
     close_map(&io.pool);
